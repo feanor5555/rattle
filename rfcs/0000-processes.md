@@ -1,5 +1,5 @@
 - Start date: 2026-12-29
-- RFC PR: (fill in after opening)
+- RFC PR: [#1125](https://github.com/rattle-foundation/rattle/pull/1125)
 - Tracking issue: #91
 
 # Summary
