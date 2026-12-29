@@ -7,9 +7,12 @@
 Let a proved Rattle program start another program and wait for it. The theorem about a compiled program speaks of one
 process that runs one program, and the Linux model leaves `fork`, `vfork`, `execve`, `execveat`, `wait4` and `waitid`
 out on purpose (`left_out` in `rattle/logic/linux/calls/src/Calls.antt`). This RFC proposes what a proved program may
-claim about a process that it starts and what it cannot. In short: it may claim what it asked Linux to do (the program
-file, arguments, environment, working directory, descriptors and stdio), that a child was created, and the exit status
-that `wait4` reported for that child. It may claim nothing about what the child does.
+claim about a process that it starts and what it cannot. The child has two phases. From `fork` until a successful
+`execve` it runs the same checked code as the parent, as a copy with one thread, so everything in between is part of the
+proof: the arguments, the environment, the directory and the three streams are exactly what the parent asked for, and a
+failure before `execve` comes back through the pipe the parent holds. After `execve` succeeds the child is arbitrary:
+the proof claims only the facts the loaded program's image carries (the `NextProgram` the model computes) and the exit
+status `wait4` reports. It may claim nothing about what the arbitrary program does.
 
 # Motivation
 
@@ -23,6 +26,15 @@ The hole is not only missing rows in the syscall table. The refinement theorem i
 checked. After `fork` there are two processes, and after `execve` one of them runs a different program that was not
 checked and may do anything Linux allows. Without saying what the parent may still assume, adding the calls would
 either prove too much (about the child) or prove nothing (an axiom that hides the child).
+
+The two phases also fix what the proof of `Command` covers. Between `fork` and a successful `execve` the child runs
+`run_child` in `rattle/library/std/src/process/spawn.rt`: it resets `SIGPIPE` and the blocked-signal mask, joins the
+streams with `dup2` or `fcntl`, changes the directory, marks every other descriptor close-on-exec, and tries the
+candidate paths. That code is the checked program's own, and it is only covered if the child's steps from `fork` on are
+related to the MIR program, as a copy with one thread. If the child were foreign from `fork` on, the contract could not
+say that the arguments, the directory and the streams are the ones asked for, nor that a failure before `execve` comes
+back through the pipe, because an arbitrary child might have done anything first. So the phase boundary sits at the
+successful `execve`, not at the `fork`.
 
 The issue asks for a note first, discussed before any proof is written. This is that note.
 
@@ -41,26 +53,36 @@ fn main() -> u8 {
 
 With the design here, a proved build of this program can claim:
 
-- on `Ok(status)`: Linux created a child process of this one; in that child `execve` replaced the program with the file
-  named `/bin/true`, with the arguments, environment, working directory and three standard streams that `Command`
-  configured; no descriptor that the parent had open was still open in the child except those streams (the parent marks
-  all others close-on-exec before `execve`); and `status` is what `wait4` returned for that child: it exited with code
+- on `Ok(status)`: Linux created a child process of this one, and the child ran the checked program's own `run_child`
+  as a copy with one thread from `fork` on. In it `execve` succeeded on a file whose bytes are the image loaded
+  (`NextProgram.file`), with `NextProgram.args` and `NextProgram.env` equal to the lists the builder produced from the
+  program name, arguments, environment changes and clear flag, its working directory the one asked for, and its three
+  standard streams the configured ones (parent's, `/dev/null`, or the pipe the parent holds); no descriptor that the
+  parent had open was still open in the child except those streams (`run_child` marks all others close-on-exec before
+  `execve`); and `status` is what `wait4` returned for that child: it exited with code
   0, or a signal ended it. `success()` is then true only in the first case;
-- on `Err(error)`: the call failed before a child was left behind, or the child failed to `execve` and was reaped
-  first. `error` is the error that Linux gave, for example `NotFound` for a path that does not exist, or `InvalidInput`
-  for an argument with a zero byte, which `Command::check` refuses before `fork`.
+- on `Err(error)`: the call failed before a child was left behind, or the child failed before a successful `execve` and
+  wrote the error number through the pipe `run_child` writes it to, and was reaped first. `error` is the error that
+  Linux gave, for example `NotFound` for a path that does not exist, or `InvalidInput` for an argument with a zero byte,
+  which `Command::check` refuses before `fork`. Because the steps between `fork` and `execve` are the checked program's
+  own, the contract can say that the error it reports is the one the child met, and not some other failure.
 
 What it cannot claim:
 
-- what the child does. It may write to files or descriptors that the parent handed it, send signals, read anything it
-  can read, or run forever. A parent that calls `status()` without a timeout may wait forever; its contract is partial
-  (`#[partial]`) and promises nothing about termination;
+- what the child does after a successful `execve`. It may write to files or descriptors that the parent handed it, send
+  signals, read anything it can read, or run forever. A parent that calls `status()` without a timeout may wait forever;
+  its contract is partial (`#[partial]`) and promises nothing about termination;
 - that the child is the same program as some separately proved Rattle build. A proof of a program does not transfer to a
   copy of it started as a child unless a later RFC composes the two proofs;
 - that the path still names the same file later, or that a name looked up in `PATH` resolves to any particular file
   before `execve` does. The claim is about what the kernel loaded at `execve`;
 - anything about credentials, resource limits, namespaces, controlling terminals, or descriptors inherited from
   foreign code that the parent did not open;
+- that no other process writes this process's memory. Linux lets a process of the same user write another's memory,
+  through `ptrace` or `/proc/PID/mem`, depending on the system's settings (on Linux, `kernel.yama.ptrace_scope` and the
+  dumpable flag). The model does not rule this out, so it is one of the assumptions the verdict carries, named beside
+  the others: no other process of the same user attaches to or reads or writes this process's memory while it runs.
+  Without it, the model's claim that the parent's memory is unaffected by a child would not hold either;
 - `vfork` or `execveat`. The first step models `fork`, `execve` and `wait4`; `vfork` shares the parent's address
   space, which the one-process memory model is not ready for, and `execveat` adds directory-descriptor lookup.
 
@@ -84,28 +106,39 @@ What is missing is not the description of a call, but its place in the theorem. 
 `[wait4, waitid]` under "A program starts no child". The compiler's built-ins do not include them. The proof connects
 the checked MIR program to one process's execution; there is no relation between a parent's execution and a child's.
 
-## One parent, an abstracted child
+## One parent, a checked child until `execve`, an arbitrary one after
 
-The theorem is extended to a small process family:
+The theorem is extended to a process family with two phases:
 
 - The parent is the process the theorem is about, with its threads, memory, descriptors and the Linux state the model
   already tracks.
 - A child made by `fork` is a new entry in a process table, with a copy of the parent's address space and descriptors as
-  `Fork.antt` already computes. After a successful `execve` in the child, the child's state is the `NextProgram` that
-  `Execve/Call.antt` computes from the file and the tables the parent passed.
-- Steps of a child are not related to any MIR program. Each child step is a world transition: the child may perform any
-  action Linux permits, with the effects on shared kernel objects (pipes, open file descriptions and offsets, files,
-  process table and exit statuses) that Linux defines. The parent cannot observe the child's memory or registers.
-  This keeps the child's behavior an over-approximation, never an assumption that it does what the parent expects.
+  `Fork.antt` already computes. From the `fork` until a successful `execve` in that child, its steps are related to the
+  MIR program that was checked: the child is the same program as a copy with one thread, and `run_child` is covered code.
+  The calls it makes in between are model rows, not `left_out`: `fork`, `execve`, `rt_sigaction`, `rt_sigprocmask` (the
+  two that `std` makes, plus the rows the compiler already has), `dup2`/`fcntl` with `F_SETFD`, `chdir`, `close_range`,
+  `write`, `exit_group` and `read`, each with the contract of the shape `spawn.rt` passes. A `fork` is one atomic step:
+  the model takes the snapshot as one transition and demands nothing about the other threads of the parent.
+- After a successful `execve` the child's state is the `NextProgram` that `Execve/Call.antt` computes from the file and
+  the tables the parent passed, and its steps are not related to any MIR program. Each step is a world transition: the
+  child may perform any action Linux permits, with the effects on shared kernel objects (pipes, open file descriptions
+  and offsets, files, process table and exit statuses) that Linux defines. The parent cannot observe the child's memory
+  or registers. This keeps the child's behavior an over-approximation, never an assumption that it does what the parent
+  expects. `Command::new("/bin/sh")` is the common case, and the design accepts arbitrary programs from the start rather
+  than composing two Rattle proofs; composition of two proved programs is a later RFC.
 - `fork` returns the child's pid in the parent and 0 in the child's step; `execve` in a child replaces that child's
-  image with the loaded program or returns an error to it; `wait4` and `waitid` observe a child's termination status
-  from the process table, leave the child unreaped until collected, and report the same errors as Linux (`ECHILD`,
-  `EINTR`, `EINVAL`, and the rest) as `Wait.antt` already states.
+  image with the loaded program or returns an error to it; `wait4` observes a child's termination status from the
+  process table, leaves the child unreaped until collected, and reports the same errors as Linux (`ECHILD`,
+  `EINTR`, `EINVAL`, and the rest) as `Wait.antt` already states. `wait4` alone is the first step; `waitid` and `vfork`
+  come after `status` is proved.
 
 The parent's own memory is unaffected by what a child does after `fork`: in the model the child has copies of the
 parent's mappings, not shared writable pages (the kernel's copy-on-write is invisible except through shared file
 descriptors and memory that the program itself asked to be shared). Shared descriptors and files are the place where a
-child's effects reach the parent, and the existing io/file contracts already talk about those.
+child's effects reach the parent, and the existing io/file contracts already talk about those. This holds only under
+the assumption named above: no other process of the same user attaches to or writes this process's memory through
+`ptrace` or `/proc/PID/mem`. The model does not rule that out; it is a stated assumption of the verdict, not a modeled
+fact.
 
 ## Contract of `Command::status`
 
@@ -131,17 +164,19 @@ one call path.
 
 ## Changes in `std` and the model
 
-1. `x86-model`: add oracle tests for `fork`, `execve`, `wait4` and `waitid` rows in the existing x86-user test pattern
+1. `x86-model`: add oracle tests for `fork`, `execve` and `wait4` rows in the existing x86-user test pattern
    (and `x86-oracle.yml` where hardware is needed), including error paths, `ECHILD`, stopped/continued flags that the
    step chooses not to use, and a child that writes to an inherited pipe before exiting. `vfork` and `execveat` stay
    out of scope.
-2. `rattle/logic/linux/calls/src/Calls.antt`: remove `fork`, `execve`, `wait4` (and only these at first) from
-   `left_out`; add the call signatures and their contracts in `rattle/logic/linux/calls`, matching the argument and
-   buffer shapes that `std` passes. `Sysno.fork`, `Sysno.execve`, `Sysno.wait4` already exist in `Sysno`; no new
-   number is invented.
+2. `rattle/logic/linux/calls/src/Calls.antt`: remove `fork`, `execve`, `wait4` from
+   `left_out`, and add the rows `run_child` needs between `fork` and a successful `execve` — `rt_sigaction` (today in
+   the runtime group), `rt_sigprocmask` (only the blocking form exists), `dup2`, `fcntl` with `F_SETFD`, `chdir`,
+   `close_range`, `write`, `read`, `exit_group` — each with a contract matching the argument and buffer shapes that
+   `spawn.rt` passes. `Sysno.fork`, `Sysno.execve`, `Sysno.wait4` already exist in `Sysno`; no new number is invented.
 3. Refinement (`rattle/compiler/backend/refinement/linux/`): extend the executable theorem from one process to a
-   process family with the child abstraction above, so that a proved program's calls to these three syscalls go through
-   the model instead of `left_out`. The verdict names the new model rows among its assumptions, as
+   process family with the two phases above, so that a proved program's calls to these syscalls go through the model
+   instead of `left_out`, and the child's steps up to a successful `execve` are related to the same checked MIR program
+   as a copy with one thread. The verdict names the new model rows among its assumptions, and the ptrace assumption, as
    `rattle/docs/THREAT_MODEL.md` asks of every foreign call.
 4. `std::process`: move `spawn.rt` and `launch.rt` out of the `unproved` module list when `status` is proved, or add a
    proved twin beside the unproved one while the rest of the API stays unproved. Their contracts say the facts above and
@@ -156,11 +191,15 @@ one call path.
 Adding `fork`, `execve` and `wait4` to the model adds foreign code to the trusted base, as every syscall row does. The
 change cannot make a false proof pass only if:
 
-- the model's rows are conservative: every behavior that Linux allows the child after `fork` or `execve` is a permitted
-  world transition, and the status values `wait4` may return are exactly those Linux may return for that child;
-- the child is abstract: no step of the parent's execution assumes the child runs proved code, terminates, or keeps any
-  promise. A contract that only mentions the parent's memory, its descriptors, and the `ExitStatus` value keeps its
-  meaning under any child behavior;
+- the model's rows are conservative: every behavior that Linux allows the child after a successful `execve` is a
+  permitted world transition, and the status values `wait4` may return are exactly those Linux may return for that
+  child;
+- the child's steps between `fork` and a successful `execve` are related to the checked MIR program, as a copy with one
+  thread: no row assumes the child runs arbitrary code there, and no row assumes it runs proved code either — the phase
+  ends where the code stops being the checked program's;
+- after a successful `execve` no step of the parent's execution assumes the child runs proved code, terminates, or keeps
+  any promise. A contract that only mentions the parent's memory, its descriptors, and the `ExitStatus` value keeps its
+  meaning under any child behavior, with the ptrace assumption named above;
 - the refinement theorem relates the parent to the same MIR program it proved before, with the new syscall calls
   answered by the model, not by an axiom that says the call succeeded;
 - the oracle tests compare the new rows with real Linux on the same inputs, and a planted wrong row (for example a
@@ -201,19 +240,20 @@ with proofs and tests; no change is made to the AnTT kernel or to the compiler's
 
 # Unresolved questions
 
-To settle in discussion before the proof PRs:
+Settled in the discussion of the first draft (AlxcBTW, 2026-12-29):
 
-1. Is the child abstraction through world transitions acceptable, or do maintainers want the first step to compose two
-   Rattle programs only (child's MIR related to its executable) and leave arbitrary executables for later?
-2. Should `Command::status`'s first contract require that all other threads of the parent are idle during spawn (the
-   existing API takes `&mut self`, but other threads can still open descriptors)? Or should the model state the fork
-   snapshot as atomic?
-3. Is `wait4` enough for the first step, or should `waitid` be included since `Wait.antt` already has it?
-4. Where should the new model rows' oracle tests live: the existing `x86-user` test lists, or a new process test
-   folder? (No new workflow is needed if the existing `x86-oracle` pattern can carry them.)
-5. Should `spawn` and `output` share the model work, or wait until `status` lands and the process family is shown to
-   hold?
+1. Arbitrary programs from the start, not the composition of two Rattle proofs: `Command::new("/bin/sh")` is the common
+   case. Composition stays a later RFC.
+2. The `fork` is one atomic step; no demand on the other threads of the parent.
+3. `wait4` alone in the first step; `waitid` after `status` is proved.
+4. Where the new model rows' oracle tests live — the existing `x86-user` test lists or a new process test folder — is
+   still open, and the implementer's call once the rows exist.
+5. `spawn` and `output` come after `status` is done and the process family is shown to hold.
 
 # Revisions
 
 - 2026-12-29: first draft.
+- 2026-12-29: second draft, after AlxcBTW's read: the child is checked code from `fork` to a successful `execve` and
+  arbitrary after it (the phase boundary moved to the `execve`, the rows `run_child` needs are listed), and the
+  ptrace/`/proc/PID/mem` question is settled as a named assumption of the verdict rather than something the model
+  rules out. The five open questions are settled, except where the tests live.
