@@ -17,6 +17,7 @@ know, and refuses a `version` that it does not know.
 | `unfold-suggestion` | a verified `unfolding` + `grind` suggestion | after the `goal` lines, for each open goal closed by unfolding one of the top 3 crate specs (`--no-unfold` omits it; `--unfold-seconds` sets the total time budget) |
 | `error` | any other error or warning of a step | each one that is not about goals |
 | `left-out` | the files that no step read | at most one, before the first goal, and only when a file of `specs/`, `lemmas/` or `proofs/` is no `.antt` file |
+| `src-file-left-out` | the files of `src/` that the steps got no copy of | at most one, before the first goal, and only when a file of `src/` has no `.rt`, `.rs` or `.antt` name |
 | `prove-finished` | the end | always the last line, whatever way `prove` ended |
 
 ## A `left-out` line
@@ -28,6 +29,14 @@ module first, each with `file` (relative to the folder of `Rattle.json`), `kind`
 person may think it is read, as `"not read: a module's name ends in exactly .antt"` and `"a folder, not a module"`). Names are the file's
 own, with control characters shown as U+FFFD. `.DS_Store`, `Thumbs.db` and `desktop.ini` are not counted. The last line has `left_out` (the count)
 when there was one.
+
+## A `src-file-left-out` line
+
+A file of `src/` with no `.rt`, `.rs` or `.antt` name reaches no step: `build` and `run` read it where it stands, but the copies in
+`target/prove/in/` hold none of it, as a package hands the build no other file. An `include_str!` or `include_bytes!` of such a file
+therefore builds and yet stops `prove`, so `prove` names the files it copied none of. It has `count` (all of them, in the whole run)
+and `files`, at most 50, each with `file` (relative to the folder of `Rattle.json`). Names are the file's own, with control characters
+shown as U+FFFD. `.DS_Store`, `Thumbs.db` and `desktop.ini` are not counted. The last line has `src_left` (the count) when there was one.
 
 ## A `goal` line
 

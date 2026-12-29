@@ -544,6 +544,9 @@ Before the first step, the files that `rattle_library` names (`src/`, and the `.
 `proofs/`) are copied into `target/prove/in/`, and the steps read the copies: a file that you save while it runs, a file
 outside those folders and a link in them change nothing, as in Bazel's sandbox, and a link or a folder that is a link is
 refused. A step runs with the environment that Bazel gives it (nothing of yours), and one command at a time in a target folder.
+A file of `src/` that has no `.rt`, `.rs` or `.antt` name is not copied, as a package hands the build no other file, and `prove` names
+these files in one note before the first step: `build` and `run` do read them, so a program that takes one with `include_str!` builds
+and yet stops `prove`.
 A crate named like one of the standard library, with a `src/lib.rt` and a `src/lib.rs`, with a dependency named twice or with
 a setting of the wrong type is refused, as Bazel refuses it.
 

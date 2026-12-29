@@ -943,7 +943,9 @@ class Hardening(ProveBase):
         write(pkg / "crates/sift/extra.rt", "fn g() {}\n")
         write(pkg / "crates/sift/notes.antt", "-- x\n")
         write(pkg / "crates/sift/src/data.txt", "text that a `crates.bzl` package would not have\n")
-        self.assertEqual(self.prove(pkg)[0], 0)
+        status, _, err = self.prove(pkg)
+        self.assertEqual(status, 0)
+        self.assertIn('"crates/sift/src/data.txt"', err)  # a step has none of it, and `prove` says so
         copied = {p.relative_to(pkg / "target/prove/in/sift").as_posix()
                   for p in (pkg / "target/prove/in/sift").rglob("*") if p.is_file()}
         self.assertEqual(copied, {"src/lib.rt", "specs/Lib.antt", "proofs/Lib.antt"})

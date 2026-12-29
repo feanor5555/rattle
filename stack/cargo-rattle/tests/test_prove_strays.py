@@ -4,7 +4,9 @@
 """A file in specs/, lemmas/ or proofs/ that is no .antt file (a README, the notes of a person or of a coding
 agent, `Types.antt.later`) is left out by `prove`, and one line says so. It is never read, never copied, never
 part of what `status` compares, and it never looks as if it had been checked. A name that is close to a module's
-gets a hint. A link, a pipe, a file for Bazel, a source that is no proof, and two names that a disk which ignores
+gets a hint. A file of `src/` that has no `.rt`, `.rs` or `.antt` name is copied to no step either — `build` and
+`run` do read it, so a line of its own names it — and a file that an `include_str!` takes fails only `prove`.
+A link, a pipe, a file for Bazel, a source that is no proof, and two names that a disk which ignores
 case would make one, are still refused.
 
 Run: python3 -m unittest discover -s tests -v
@@ -24,6 +26,10 @@ from test_cargo_rattle import cargo_rattle
 
 def notes_lines(err):
     return [line for line in err.splitlines() if line.startswith("note: ") and ".antt file, so" in line]
+
+
+def src_lines(err):
+    return [line for line in err.splitlines() if line.startswith("note: ") and "no .rt, .rs or .antt name" in line]
 
 
 class Strays(test_prove.ProveBase):
@@ -126,11 +132,84 @@ class Strays(test_prove.ProveBase):
         self.assertEqual(status, 0, err)
         self.assertIn('"crates/sift/proofs/Types.antt/" (a folder, not a module)', notes_lines(err)[0])
 
-    def test_a_note_in_src_is_no_business_of_this_line(self):
+    def test_a_note_in_src_gets_a_line_of_its_own(self):
+        # a file of src/ that is no source: `build` and `run` read it, the steps get no copy, and one line says so
         pkg = self.lib({"proofs/Lib.antt": "-- p\n", "src/NOTES.md": "x"})
         status, _, err = self.prove(pkg)
         self.assertEqual(status, 0, err)
-        self.assertEqual(notes_lines(err), [])
+        self.assertEqual(notes_lines(err), [])  # a file of src/ is not a stray of specs/, lemmas/ or proofs/
+        self.assertEqual(len(src_lines(err)), 1, err)
+        line = src_lines(err)[0]
+        self.assertIn("a file", line)
+        self.assertIn('"crates/sift/src/NOTES.md"', line)
+        self.assertIn("`build` and `run` read the file where it stands", line)
+        # no step was given it, and no copy of it was made
+        for command, _ in self.exec.calls:
+            self.assertFalse([w for w in command if "NOTES.md" in w], command)
+        copies = [p.name for p in (pkg / "target" / "prove" / "in").rglob("*") if p.is_file()]
+        self.assertNotIn("NOTES.md", copies)
+
+    def test_a_program_with_a_notice_proves_and_hears_of_its_file(self):
+        # the shape of the report: include_str! of a file that `build` takes and the copies do not have
+        pkg = self.package(self.work / "p", {"notice": ("bin", ["std"], {"src/notice.txt": "hello\n"})})
+        status, _, err = self.prove(pkg)
+        self.assertEqual(status, 0, err)  # the stub step cannot read, so this is about the note alone
+        self.assertIn('"crates/notice/src/notice.txt"', src_lines(err)[0])
+
+    def test_the_src_line_names_at_most_five_then_and_n_more(self):
+        pkg = self.lib({"src/n%d.txt" % i: "x" for i in range(8)})
+        status, _, err = self.prove(pkg)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(len(src_lines(err)), 1, err)
+        line = src_lines(err)[0]
+        self.assertIn("8 files", line)
+        self.assertEqual(line.count("crates/sift/src/"), 5)
+        self.assertTrue(line.endswith("and 3 more"), line)
+
+    def test_litter_in_src_is_not_named_and_only_litter_gives_no_line(self):
+        pkg = self.lib({"src/.DS_Store": "x"})
+        status, _, err = self.prove(pkg)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(src_lines(err), [])
+        self.assertNotIn("DS_Store", err)
+        write(pkg / "crates/sift/src/.hidden", "y")
+        status, _, err = self.prove(pkg)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(len(src_lines(err)), 1, err)
+        self.assertIn(".hidden", src_lines(err)[0])
+        self.assertNotIn("DS_Store", err)
+
+    def test_a_note_in_src_and_one_in_proofs_give_two_lines(self):
+        pkg = self.lib({"proofs/Lib.antt": "-- p\n", "src/notice.txt": "hello\n", "proofs/notes.txt": "x"})
+        status, _, err = self.prove(pkg)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(len(notes_lines(err)), 1, err)
+        self.assertEqual(len(src_lines(err)), 1, err)
+        self.assertIn('"crates/sift/src/notice.txt"', src_lines(err)[0])
+        self.assertNotIn("proofs/notes.txt", src_lines(err)[0])
+        self.assertNotIn("src/notice.txt", notes_lines(err)[0])
+
+    def test_json_has_a_line_of_its_own_for_src_files_that_no_step_got(self):
+        pkg = self.lib({"proofs/Lib.antt": "-- p\n", "src/notice.txt": "hello\n", "specs/README.md": "x"})
+        status, out, err = self.prove(pkg, "--message-format", "json")
+        self.assertEqual(status, 0, err)
+        lines = [json.loads(line) for line in out.splitlines()]
+        got = [l for l in lines if l["reason"] == "src-file-left-out"]
+        self.assertEqual(len(got), 1, lines)
+        self.assertEqual((got[0]["version"], got[0]["count"]), (1, 1))
+        self.assertEqual(got[0]["files"], [{"file": "crates/sift/src/notice.txt"}])
+        left = next(l for l in lines if l["reason"] == "left-out")  # specs/README.md stays that line's business
+        self.assertEqual(left["count"], 1)
+        self.assertEqual(lines[-1]["src_left"], 1)
+        self.assertEqual(lines[-1]["left_out"], 1)
+
+    def test_json_has_no_such_line_without_a_src_file(self):
+        pkg = self.lib({"src/.DS_Store": "x"})
+        status, out, err = self.prove(pkg, "--message-format", "json")
+        self.assertEqual(status, 0, err)
+        lines = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([l["reason"] for l in lines], ["prove-finished"])
+        self.assertNotIn("src_left", lines[0])
 
     def test_json_has_a_line_of_its_own_for_what_was_left_out(self):
         pkg = self.lib({"proofs/Lib.antt": "-- p\n", "proofs/AGENTS.md": "x", "proofs/Old.antt.later": "x", "specs/Types.antt/inner.antt": "x"})

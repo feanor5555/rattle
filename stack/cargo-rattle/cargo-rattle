@@ -11694,6 +11694,21 @@ def stray_line(strays, total):
         "it is" if total == 1 else "they are", "it" if total == 1 else "them", ", ".join(words))
 
 
+def src_left_line(names, total):
+    """The one line about files of src/ that the steps get no copy of: names and the count, or None if none.
+    The names come last, at most _PROVE_STRAY_NAMES of them, then `and N more`."""
+    if not total:
+        return None
+    words = [q(name, 80) for name in names[:_PROVE_STRAY_NAMES]]
+    more = total - len(words)
+    if more:
+        words.append("and %d more" % more)
+    return ("note: %s in src/ %s no .rt, .rs or .antt name, so the copies that the steps read have none of %s, "
+            "though `build` and `run` read the file where it stands: %s" % (
+                "a file" if total == 1 else "%d files" % total, "has" if total == 1 else "have",
+                "it" if total == 1 else "them", ", ".join(words)))
+
+
 _PROVE_MOST = 1 << 20  # the largest number that crates.bzl takes for a setting
 _PROVE_BIN = "bazel-out/k8-fastbuild/bin"
 _PROVE_CRATE_BYTES = 256 << 20  # the most that the files of one crate may have in all: they are copied
@@ -12932,6 +12947,7 @@ class Prove:
         self.read_sums = {}
         self.read_folders = []
         self.strays, self.strays_seen = [], 0  # what specs/, lemmas/ and proofs/ have that no step reads
+        self.src_left, self.src_left_seen = [], 0  # what src/ has that the steps get no copy of
 
     # --- running the compiler
     def say(self, verb, text):
@@ -13466,7 +13482,11 @@ class Prove:
                     if folder != "src":
                         refuse_proof_file("the crate `%s`" % crate.name, where)
                     if not name.endswith(_PROVE_SOURCES):
-                        continue  # crates.bzl takes no other file of a package, so a step has none of them
+                        # crates.bzl takes no other file of a package, so a step has none of them. `build` reads
+                        # the file where it stands: say once that this copy has none, since an `include_str!` of
+                        # it stops a step with an error about the file and no word about being copied.
+                        self.src_left_out(path, name)
+                        continue
                     files += 1
                     total += path.lstat().st_size
                     if files > _PROVE_CRATE_FILES or total > _PROVE_CRATE_BYTES:
@@ -13510,6 +13530,24 @@ class Prove:
                 self.json.emit({"reason": "left-out", "count": self.strays_seen, "files": [
                     {"file": visible(name.rstrip("/")), "kind": "folder" if name.endswith("/") else "file", "hint": hint}
                     for name, hint in sorted(self.strays, key=lambda item: (item[1] is None, item[0]))[:_PROVE_STRAY_JSON]]})
+
+    def src_left_out(self, path, name):
+        """A file of a crate's src/ that the steps get no copy of, kept to be named once, at the start."""
+        if name.lower() in _PROVE_LITTER:
+            return
+        self.src_left_seen += 1
+        if len(self.src_left) < _PROVE_STRAY_KEPT:
+            self.src_left.append(self.path(path))
+
+    def tell_src_left_out(self):
+        """One line for the whole run about src/ files that reach no step, before the first step."""
+        line = src_left_line(self.src_left, self.src_left_seen)
+        if line:
+            print(visible(line), file=sys.stderr)
+            if self.json is not None:  # an editor or an agent reads only the stream on standard output
+                self.json.src_left = self.src_left_seen
+                self.json.emit({"reason": "src-file-left-out", "count": self.src_left_seen, "files": [
+                    {"file": visible(name)} for name in sorted(self.src_left)[:_PROVE_STRAY_JSON]]})
 
     def check_unedited(self):
         """The steps read copies. If a file of a crate is another now (or is new, or gone), the verdict
@@ -14055,6 +14093,7 @@ class Prove:
             (self.out / "bin").mkdir(exist_ok=True)
         self.stamp_copies()
         self.tell_left_out()
+        self.tell_src_left_out()
         programs = []
         skipped = {}  # {a package whose tests are not proved: its crates in this proof}
         for name in order:
@@ -14386,6 +14425,7 @@ class JsonReport:
         self.out = out or sys.stdout
         self.ids = self.goals = self.errors = 0
         self.left_out = 0  # the files that were left out of the proof (a `left-out` line has them)
+        self.src_left = 0  # the src/ files that reached no step (a `src-file-left-out` line has them)
         self.errors_found = self.errors_listed = 0  # of the steps whose list of errors was cut
         self.crate = None
         self.broken_by = None  # (function, how, goal, block) -> the entry of `broken by`, or None
@@ -14510,6 +14550,8 @@ class JsonReport:
                 line["checked_may_lack"] = True
         if self.left_out:  # files that no step read: the `left-out` line names them
             line["left_out"] = self.left_out
+        if self.src_left:  # src/ files that the steps got no copy of: the `src-file-left-out` line names them
+            line["src_left"] = self.src_left
         self.emit(line)
 
 
