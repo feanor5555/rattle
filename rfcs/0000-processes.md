@@ -59,8 +59,8 @@ With the design here, a proved build of this program can claim:
   program name, arguments, environment changes and clear flag, its working directory the one asked for, and its three
   standard streams the configured ones (parent's, `/dev/null`, or the pipe the parent holds); no descriptor that the
   parent had open was still open in the child except those streams (`run_child` marks all others close-on-exec before
-  `execve`); and `status` is what `wait4` returned for that child: it exited with code
-  0, or a signal ended it. `success()` is then true only in the first case;
+  `execve`); and `status` is what `wait4` returned for that child: it exited with a code, 0 or not, or a signal ended
+  it. `success()` is true only when it exited with 0;
 - on `Err(error)`: the call failed before a child was left behind, or the child failed before a successful `execve` and
   wrote the error number through the pipe `run_child` writes it to, and was reaped first. `error` is the error that
   Linux gave, for example `NotFound` for a path that does not exist, or `InvalidInput` for an argument with a zero byte,
@@ -240,7 +240,8 @@ with proofs and tests; no change is made to the AnTT kernel or to the compiler's
 
 # Unresolved questions
 
-Settled in the discussion of the first draft (AlxcBTW, 2026-12-29):
+Settled in the discussion of the first draft (AlxcBTW, 2026-12-29); they are this draft's decisions, and the discussion
+that accepts the RFC may revisit them:
 
 1. Arbitrary programs from the start, not the composition of two Rattle proofs: `Command::new("/bin/sh")` is the common
    case. Composition stays a later RFC.
@@ -249,6 +250,11 @@ Settled in the discussion of the first draft (AlxcBTW, 2026-12-29):
 4. Where the new model rows' oracle tests live — the existing `x86-user` test lists or a new process test folder — is
    still open, and the implementer's call once the rows exist.
 5. `spawn` and `output` come after `status` is done and the process family is shown to hold.
+6. (Added in the third draft.) A child a signal ends in the steps before `execve` writes no error number, and `wait4`
+   does not say when the signal came: the pipe's end without a number cannot tell that child from one that ran
+   `execve`, so the `Ok` claim of a successful `execve` is not established by it alone. Whether the claim weakens to
+   what the pipe and `wait4` establish, or the implementation gains a marker written before `execve`, is for this
+   discussion.
 
 # Revisions
 
@@ -257,3 +263,7 @@ Settled in the discussion of the first draft (AlxcBTW, 2026-12-29):
   arbitrary after it (the phase boundary moved to the `execve`, the rows `run_child` needs are listed), and the
   ptrace/`/proc/PID/mem` question is settled as a named assumption of the verdict rather than something the model
   rules out. The five open questions are settled, except where the tests live.
+- 2026-12-29: third draft, after coderabbit's read: the `status` claim says the child exited with a code, 0 or not, or
+  a signal ended it, and `success()` is true only for an exit with 0; the question whether a child a signal ends before
+  `execve` can be told from one that ran it is added as open question 6; the settled questions are marked as this
+  draft's decisions, open to the discussion that accepts the RFC.
