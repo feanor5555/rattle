@@ -2301,6 +2301,10 @@ CONTROLS = [
     # A fork's own main is taken for the base's, and its red run is called the base's.
     (CI + "red.py", 'return ((run.get("head_repository") or {}).get("full_name")) == gh.repo', "return True",
      "test_red.Elsewhere.test_a_fork_s_own_main_is_not_the_base", "test_a_fork_s_own_main_is_not_the_base"),
+    # A typing failure gets the build of the crate, which passes without repeating the step when the crate does not prove on build.
+    (CI + "red.py", '"typing" if re.fullmatch(r"Checking the typing of", m["what"]) else "build"', '"build"',
+     "test_red.Bazel.test_a_typing_failure_is_kept_distinct_and_its_named_test_is_suggested",
+     "test_a_typing_failure_is_kept_distinct_and_its_named_test_is_suggested"),
     # The remedy uses the ordinary share for a library step, or rounds only after applying the share.
     (CI + "step_memory.py", "math.ceil(peak) * percent", "math.ceil(peak) * RESERVED_PERCENT",
      "test_step_memory.Judging", "test_the_same_peak_passes_with_the_suggested_reservation"),

@@ -44,14 +44,32 @@ class Bazel(unittest.TestCase):
         self.assertIn("compiler/cli/rattle/src/build/incremental.rt:62:10", "\n".join(got.failures[0].why))
         self.assertEqual(got.unbuilt, ["//compiler/cli:cli_test"])
 
-    def test_a_typing_failure_is_a_build_and_not_sent_to_a_dev_target(self):
-        # Made up: a typing step of a crate that has a .dev target.
+    def test_a_typing_failure_is_kept_distinct_and_its_named_test_is_suggested(self):
+        # Made up: a typing failure of the two crates that do not prove on build, and the tests that check their proofs.
+        log = """ERROR: /r/BUILD:1:1: Checking the typing of //compiler/antt:antt failed: (Exit 1)
+  error: bad type
+ERROR: /r/BUILD:1:1: Checking the typing of //compiler/cli/rattle:rattle.crate failed: (Exit 1)
+  error: bad type
+//compiler/antt:antt_test                          FAILED TO BUILD
+//compiler/cli/rattle:rattle_verdict_test          FAILED TO BUILD
+"""
+        got = reading(log)
+        self.assertEqual([f.kind for f in got.failures], ["typing", "typing"])
+        self.assertEqual([f.consumer for f in got.failures], ["//compiler/antt:antt_test", "//compiler/cli/rattle:rattle_verdict_test"])
+        texts = [c.text() for c in red.commands(got.failures, ROOT)]
+        self.assertTrue(any("bazel test" in t and "//compiler/antt:antt_test" in t for t in texts), texts)
+        self.assertTrue(any("bazel test" in t and "//compiler/cli/rattle:rattle_verdict_test" in t for t in texts), texts)
+        self.assertFalse(any("bazel build" in t for t in texts), texts)
+        self.assertFalse(any(".dev" in t for t in texts), texts)
+
+    def test_a_typing_failure_with_no_test_named_gets_no_command(self):
+        # Made up: a typing step of a crate that has a .dev target, and no test in the log. A build of the crate can
+        # pass without repeating the step, so nothing is suggested for it.
         log = "ERROR: /r/BUILD:1:1: Checking the typing of //compiler/cli/rattle:rattle.crate failed: (Exit 1)\n  error: bad type\n"
         got = reading(log)
-        self.assertEqual([f.kind for f in got.failures], ["build"])
-        texts = [c.text() for c in red.commands(got.failures, ROOT)]
-        self.assertTrue(any("bazel build" in t and "rattle.crate" in t for t in texts), texts)
-        self.assertFalse(any(".dev" in t for t in texts), texts)
+        self.assertEqual([f.kind for f in got.failures], ["typing"])
+        self.assertEqual(got.failures[0].consumer, "")
+        self.assertEqual(red.commands(got.failures, ROOT), [])
 
     def test_a_test_that_only_failed_once_is_flaky_and_is_not_the_cause(self):
         # Made up: one real FLAKY line after a theorem failure.
@@ -712,6 +730,19 @@ class Repeat(unittest.TestCase):
                 mock.patch.object(red, "finish", return_value=0), redirect_stdout(io.StringIO()):
             status = red.repeat(self.root, state, False, call=lambda argv, cwd=None: 0)
         self.assertEqual(status, 0)
+
+    def test_a_failure_that_cannot_be_repeated_is_said_not_to_repeat_and_never_finishes(self):
+        state = {"run": 1, "sha": None, "base": None,
+                 "left": [asdict(red.Failure("typing", "//compiler/antt:antt", "rattle", ["error: bad type"]))]}
+        buf = io.StringIO()
+        with mock.patch.object(red, "commands", return_value=[]), \
+                mock.patch.object(red, "finish", side_effect=AssertionError("must not finish")), redirect_stdout(buf):
+            status = red.repeat(self.root, state, False, call=lambda argv, cwd=None: 0)
+        self.assertEqual(status, 1)
+        self.assertIn("Not repeated", buf.getvalue())
+        self.assertNotIn("All of them pass", buf.getvalue())
+        kept = json.loads((self.root / ".git/red.json").read_text(encoding="utf-8"))
+        self.assertEqual([f["name"] for f in kept["left"]], ["//compiler/antt:antt"])
 
 
 class Show(unittest.TestCase):
