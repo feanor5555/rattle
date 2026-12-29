@@ -1,3 +1,4 @@
+import contextlib
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
@@ -311,6 +312,7 @@ class StatusTests(ProveBase):
         self.assertEqual(self.states(), {"app::main": "proved", "app::quiet": "no-contract"})
 
     def test_status_names_unproved_target_files_even_with_a_fresh_verdict(self):
+        os.environ[cargo_rattle.RECORD_HOME_ENV] = str(self.tmp / "records")  # else Windows has a place of its own
         files = ["src/io.aarch64-linux.rt", "src/io.arm64-macos.rt", "src/io.windows.rt",
                  "src/nested/extra.windows.rt"]
         write_package(self.dir, {"app": {"path": ".", "deps": ["std"]}},
@@ -328,9 +330,8 @@ class StatusTests(ProveBase):
         for path in files:
             self.assertIn("unproved  " + path, text)
         self.assertEqual(self.states(), {"app::main": "proved", "app::io::read": "proved"})
-        with mock.patch.object(cargo_rattle, "IS_WINDOWS", True):
-            self.assertEqual(self.report()["crates"][0]["unproved_files"], files)
-            self.assertEqual(self.proved_count(), 0)
+        with self.on_windows():
+            self.assertEqual(self.report(), report)
 
     def test_status_json_is_readable_on_a_console_that_lacks_a_letter_of_a_path(self):
         write_package(self.dir, {"app": {"path": ".", "deps": ["std"]}}, {"src/main.rt": "fn main() {}\n"})
@@ -516,6 +517,15 @@ class StatusTests(ProveBase):
         self.assertIn("cargo rattle status", lines[2])
         self.assertTrue(all("nothing was proved" not in line for line in lines))
 
+    def test_on_windows_the_end_of_a_build_says_which_program_was_proved(self):
+        report = {"summary": dict.fromkeys(("proved", "proved-up-to", "unproved", "no-contract", "foreign", "not-compiled"), 0),
+                  "assumptions": [], "assumptions_may_lack": False, "rests_on": "", "proof_target": "x86_64-linux"}
+        which = "`cargo rattle prove` (the program for x86_64-linux, not this one for Windows), "
+        for windows, proved, said in ((True, 1, True), (True, 0, False), (False, 1, False)):
+            with self.subTest(windows=windows, proved=proved), mock.patch.object(cargo_rattle, "IS_WINDOWS", windows):
+                report["summary"]["proved"] = proved
+                self.assertEqual(which in cargo_rattle.status_lines(report)[0], said)
+
     def test_it_is_quick_on_a_large_crate(self):
         body = "".join("pub fn f%d(x: u8) -> u8 requires { x < 9 } { x }\n" % i for i in range(3000))
         write_package(self.dir, {"app": {"path": ".", "deps": ["std"]}}, {"src/main.rt": body})
@@ -524,6 +534,13 @@ class StatusTests(ProveBase):
         self.assertLess(time.monotonic() - started, 5.0)
 
     # --- a verdict counts by the contents of the files, never by their times
+
+    @contextlib.contextmanager
+    def on_windows(self):
+        """As Windows does it, with the package and the records that are there."""
+        shutil.copyfile(self.compiler / "rattle", self.compiler / "rattle.exe")
+        with mock.patch.object(cargo_rattle, "IS_WINDOWS", True):
+            yield
 
     def stand(self):
         """A program above a library, proved: what the record tests start from."""
@@ -542,28 +559,14 @@ class StatusTests(ProveBase):
         self.assertIn(why, "\n".join(c["why"] for c in report["crates"]))
         return report
 
-    def assert_needs_linux(self):
-        with mock.patch.object(cargo_rattle, "IS_WINDOWS", True):
-            report, text = self.report(), self.status()
-        self.assertEqual(report["summary"]["proved"] + report["summary"]["proved-up-to"], 0, report)
-        for crate in report["crates"]:
-            self.assertEqual(crate["state"], "unproved", crate)
-            self.assertIn("proofs need Linux", crate["why"])
-        self.assertNotIn("cargo rattle prove", text)
-        self.assertNotIn("record", text)
-
-    def test_on_windows_each_crate_says_that_proofs_need_linux(self):
-        write_package(self.dir, {
-            "app": {"path": ".", "deps": ["std"]},
-            "base": {"path": "base", "deps": ["std"]},
-            "odd": {"path": "odd", "deps": ["std"], "axioms": True}}, {
-            "src/main.rt": "fn main() {}", "base/src/lib.rt": "pub fn f() {}",
-            "odd/src/lib.rt": "pub fn g() {}"})
-        self.assert_needs_linux()
-
-    def test_on_windows_a_verdict_brought_from_linux_does_not_count(self):
+    def test_on_windows_it_says_the_same_and_names_the_target(self):
+        os.environ[cargo_rattle.RECORD_HOME_ENV] = str(self.tmp / "records")  # else each system has its own place
         self.stand()
-        self.assert_needs_linux()
+        on_linux = self.report()
+        with self.on_windows():
+            self.assertEqual(self.report(), on_linux)
+            self.assertIn("proof target: x86_64-linux", self.status())
+        self.assertGreater(on_linux["summary"]["proved"], 0)
 
     def test_only_legacy_or_matching_proof_targets_count(self):
         self.stand()
@@ -646,6 +649,27 @@ class StatusTests(ProveBase):
         (self.dir / "Rattle.json").write_text(json.dumps(manifest), encoding="utf-8")
         os.utime(self.dir / "Rattle.json", ns=(before.st_atime_ns, before.st_mtime_ns))
         self.assert_unproved("`Rattle.json` changed after the proof")
+
+    def test_a_folder_that_linux_does_not_find_any_more_is_unproved(self):
+        """A disk that ignores case still finds `proofs` once it is `Proofs`, and the same bytes in it."""
+        self.stand()
+        for folder, part in ((self.dir, "Rattle.json"), (self.dir, "src"), (self.dir / "base", "src")):
+            with self.subTest(part), mock.patch.object(cargo_rattle, "_ignores_case", lambda path: True):
+                with mock.patch.object(cargo_rattle, "_under_another_name", lambda here, written: (Path(here), written) == (folder, part)):
+                    self.assert_unproved("`%s` from %s leads to" % (part, folder))
+                self.assertGreater(self.proved_count(), 0)
+
+    def test_a_folder_in_other_letters_is_unproved(self):
+        for was, now in (("src", "Src"), ("specs", "SPECS"), ("base/src", "base/SRC"), ("base", "Base")):
+            with self.subTest(now):
+                shutil.rmtree(self.dir)
+                self.dir.mkdir()
+                self.stand()
+                os.rename(self.dir / was, self.dir / now)
+                if not (self.dir / was).exists():
+                    self.skipTest("this disk tells the letters apart")
+                with mock.patch.object(cargo_rattle, "_ignores_case", lambda path: True):
+                    self.assert_unproved("does not get there by it")
 
     def test_an_edit_while_prove_runs_gives_no_verdict_and_stays_unproved(self):
         write_package(self.dir, {"app": {"path": ".", "deps": ["std"]}}, {"src/main.rt": "#[total]\nfn main() {}\n"})
@@ -1149,7 +1173,8 @@ class StatusTests(ProveBase):
         self.assertIn("src/b/mod.rs", text)
 
     def test_a_file_name_of_other_case_is_not_the_modules_file(self):
-        self.trap({"src/main.rt": self.main_with("mod b;"), "src/B.rt": self.FALSE_F}, ["good", "main"])
+        with mock.patch.object(cargo_rattle, "_ignores_case", lambda folder: False):  # else `prove` refuses it
+            self.trap({"src/main.rt": self.main_with("mod b;"), "src/B.rt": self.FALSE_F}, ["good", "main"])
         self.assertNotIn("app::b::f", self.functions())
         self.assertIn("no file for `mod b;`", self.status())
 
@@ -1174,6 +1199,85 @@ class StatusTests(ProveBase):
                            None)
         self.assertNotIn("app::b::f", states)
         self.assertEqual(self.report()["summary"]["tests"], 1)
+
+    def test_cfg_any_test_or_feature_on_mod_impl_trait_and_inner_is_not_counted_as_tests(self):
+        # Regression test for #993: `cfg(any(test, feature = "x"))` can hold in a non-test build,
+        # so functions inside must be listed (with doubt from the cfg) instead of counted as tests.
+        src_m = (
+            '#[cfg(any(test, feature = "x"))]\n'
+            "mod checks {\n"
+            "    pub fn no_contract(x: u32) -> u32 { x }\n"
+            "}\n"
+            "pub struct S;\n"
+            '#[cfg(any(test, feature = "x"))]\n'
+            "impl S {\n"
+            "    pub fn helper() -> u32 { 1 }\n"
+            "}\n"
+            '#[cfg(any(test, feature = "x"))]\n'
+            "trait T {\n"
+            "    fn default_fn() -> u32 { 2 }\n"
+            "}\n"
+        )
+        src_inner = '#![cfg(any(test, feature = "x"))]\npub fn inner_fn() -> u32 { 3 }\n'
+        states = self.trap(
+            {
+                "src/main.rt": self.main_with("mod m;\nmod inner_mod;"),
+                "src/m.rs": src_m,
+                "src/inner_mod.rs": src_inner,
+            },
+            ["good", "main", "m-checks-no_contract", "m-impl-S-helper", "m-T-default_fn", "inner_mod-inner_fn"],
+        )
+        report = self.report()
+        self.assertEqual(report["summary"]["tests"], 0, report)
+        for name in (
+            "app::m::checks::no_contract",
+            "app::m::S::helper",
+            "app::m::T::default_fn",
+            "app::inner_mod::inner_fn",
+        ):
+            self.assertIn(name, states, states)
+            self.assertEqual(states[name], "no-contract", states)
+        notes = {f["name"]: f["notes"] for c in report["crates"] for f in c["functions"]}
+        self.assertTrue(any("cfg(any(test," in n for n in notes["app::m::checks::no_contract"]), notes)
+        self.assertTrue(any("cfg(any(test," in n for n in notes["app::inner_mod::inner_fn"]), notes)
+
+    def test_cfg_is_test_only_boolean_combinations(self):
+        # `cfg(all(test, ...))` and equivalent forms remain test-only; `any(test, ...)` and
+        # non-test or unsatisfiable predicates do not.
+        src_m = (
+            "#[cfg(all(test, unix))]\n"
+            "mod a { pub fn t1() {} }\n"
+            "#[cfg(all(test, not(windows)))]\n"
+            "mod b { pub fn t2() {} }\n"
+            "#[cfg(any(test, all(test, unix)))]\n"
+            "mod c { pub fn t3() {} }\n"
+            "#[cfg(not(test))]\n"
+            "mod d { pub fn non_test1() {} }\n"
+            "#[cfg(all(test, not(test)))]\n"
+            "mod e { pub fn non_test2() {} }\n"
+            '#[cfg(test = "1")]\n'
+            "mod f { pub fn non_test3() {} }\n"
+            '#[cfg(all(test, feature = r#"x"#))]\n'
+            "mod g { pub fn t4() {} }\n"
+            '#[cfg(any(test, feature = "x"))]\n'
+            "#[total]\n"
+            "pub fn standalone_fn() { loop {} }\n"
+        )
+        states = self.trap(
+            {"src/main.rt": self.main_with("mod m;"), "src/m.rs": src_m},
+            ["good", "main", "m-standalone_fn"],
+        )
+        report = self.report()
+        self.assertEqual(report["summary"]["tests"], 4, report)
+        for test_name in ("app::m::a::t1", "app::m::b::t2", "app::m::c::t3", "app::m::g::t4"):
+            self.assertNotIn(test_name, states, states)
+        for non_test in ("app::m::d::non_test1", "app::m::e::non_test2", "app::m::f::non_test3"):
+            self.assertIn(non_test, states, states)
+        # Standalone fn under `cfg(any(test, feature = "x"))` keeps a doubt from `_doubt_of`
+        # and is never silently marked proved.
+        self.assertEqual(states["app::m::standalone_fn"], "unproved", states)
+        notes = {f["name"]: f["notes"] for c in report["crates"] for f in c["functions"]}
+        self.assertTrue(any("cfg(any(test," in n for n in notes["app::m::standalone_fn"]), notes)
 
 
 FOREIGN = 'unsafe extern "C" {\n    safe fn getpid() -> u32;\n}\n'
@@ -1296,10 +1400,10 @@ class CompilerListTests(ProveBase):
     def test_the_twin_for_windows_is_read_where_the_compiler_takes_it(self):
         files = {"src/main.rt": "mod ffi;\n", "src/ffi.rt": "pub fn f() {}\n", "src/ffi.windows.rt": FOREIGN}
         for windows, names in ((True, ["app::ffi::getpid"]), (False, [])):
-            with self.subTest(windows=windows), mock.patch.object(cargo_rattle, "IS_WINDOWS", windows):
+            with self.subTest(windows=windows):
                 self.library(files)
                 crate = self.project_of_dir()
-                found = [f for f in cargo_rattle._scan_crate(crate, self.dir).functions if f.kind == "foreign"]
+                found = [f for f in cargo_rattle._scan_crate(crate, self.dir, windows).functions if f.kind == "foreign"]
                 self.assertEqual(["::".join(f.path) for f in found], names)
 
     def project_of_dir(self):

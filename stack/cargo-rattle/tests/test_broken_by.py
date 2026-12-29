@@ -84,7 +84,7 @@ class Probe:
 
     def __call__(self, command, seconds):
         self.calls.append(list(command))
-        if Path(command[0]).name == "rattle":
+        if Path(command[0]).name in ("rattle", "rattle.exe"):
             app = [a for a in command if a.startswith("app=")][0]
             self.programs.append(Path(app.split("=", 1)[1].split(",")[0]).read_text(encoding="utf-8"))
             return self.build, "" if self.build == 0 else "error: does not compile\n"
@@ -452,6 +452,17 @@ class Runs(Setup):
                       "So the values are no run of this program", line)
         self.assertNotIn("is false", line)
 
+    def test_on_windows_a_run_is_said_to_be_of_another_program_than_the_proof(self):
+        """`geo.windows.rt` can return 0 where `geo.rt`, which the proof reads, returns 1."""
+        self.windows = True
+        self.setUp()
+        self.lib("c11-count")
+        self.probe("0\n")
+        line = [l for l in said(self.human()) if l.startswith("broken by:")][0]
+        self.assertIn("I ran count(0) as a program for Windows: it returns 0, and the clause `result ≡ n` holds for that (0 ≡ 0). The proof is "
+                      "about the program for x86_64-linux. If that one does the same, the values are no run of it: something", line)
+        self.assertNotIn("this program", line)
+
     def test_a_clause_that_cannot_be_computed_is_not_called_false(self):
         self.lib("c05-withdraw")
         self.probe("4294967295\n")
@@ -550,8 +561,8 @@ class Json(Setup):
         first, second = self.goals("c03-distance")
         ran = second["broken_by"]["ran"]
         self.assertEqual(second["broken_by"]["how"], "ran")
-        self.assertEqual((ran["call"], ran["returned"], ran["holds"], ran["expected"]),
-                         ("distance(0, 1)", "4294967295", False, None))
+        self.assertEqual((ran["target"], ran["call"], ran["returned"], ran["holds"], ran["expected"]),
+                         ("x86_64-linux", "distance(0, 1)", "4294967295", False, None))
 
     def test_a_goal_with_no_values_has_null_and_the_notes_are_as_they_were(self):
         self.probe()
@@ -655,6 +666,21 @@ class TheCodeOfAPackageIsNotStartedByProve(Setup):
         self.assertEqual(len(made), 1)
         self.assertNotEqual(str(made[0]), str(folder / "target"))
         self.assertEqual(list(elsewhere.iterdir()), [])
+
+
+class TheCompilerOfTheProbe(unittest.TestCase):
+    def test_it_is_found_by_the_name_that_it_has_in_the_package(self):
+        for windows, exe in ((True, "rattle.exe"), (False, "rattle")):
+            with self.subTest(exe), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(cargo_rattle, "IS_WINDOWS", windows), \
+                    mock.patch.object(cargo_rattle, "doc_crates", lambda f: [("c", f / "src/lib.rt", [])]):
+                compiler, calls = Path(tmp) / "compiler", []
+                (compiler / "std").mkdir(parents=True)
+                (compiler / exe).write_bytes(b"")
+                by = cargo_rattle.BrokenBy(tmp, compiler, lambda file, n: None, may_run=True,
+                                           exec_=lambda command, seconds: calls.append(command[0]) or (1, ""))
+                by.build_and_run("c", ("f", [("a", "u32", False)], "u32"), {"a": 1})
+                self.assertEqual(len(calls), 1)  # it was found, so the probe is built
 
 
 @unittest.skipUnless(os.name == "posix", "groups and limits are the system's of Linux and macOS")

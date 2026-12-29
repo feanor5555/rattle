@@ -301,6 +301,35 @@ so the 4,518 s timing cannot be compared directly with cold full-run times above
 toolchain is the same pinned nightly download as in the runs above, and the compiler
 itself is still not verified.
 
+## Preview 4, rebuilt by rattlebell
+
+On 28 December 2026 the builder of [rattlebell](https://rattlebell.com) built the commit of
+preview 4 from source too, with no compiler given. The result is the `rattle` in the
+package of preview 4, byte for byte. I (oskarfreye) work on rattlebell, which is a project
+separate from this one. Claude Code looked up the facts and wrote this section.
+
+| | |
+|---|---|
+| Commit | `9e57822798fe1ee3dd8db771fc9cd88ac631c053` |
+| `rattle` built from source | `92172bca5632c6940f13a93da7af946df35c637191c1d41e501b0d5a80ff3570` |
+| `rattle` in `rattle-x86_64-linux.tar.xz` | `92172bca5632c6940f13a93da7af946df35c637191c1d41e501b0d5a80ff3570` |
+| Machine | AWS Fargate, us-west-1b, Intel Xeon Platinum 8259CL, 16 vCPU, 64 GB |
+| Finished | 28 December 2026, 03:25 UTC |
+
+The steps were those of [preview 3](#preview-3-rebuilt-by-a-package-registry), with the same
+build script and the same container. With the run of maraca.dev above, these bytes came out
+on AMD and on Intel, for two registries that each ran the build on their own.
+
+What I checked myself: I downloaded the archive of the release (SHA-256 `28c8ecdd...7ef8`,
+as on the release page), and its `rattle` has the sum above. For the rebuild I read the
+result on the registry's [page of toolchains](https://rattlebell.com/toolchains), not the
+log of the run. As for preview 3, the log, the build script and the size of the machine are
+not public, so nobody outside can check them.
+
+What it does not show is the same as for preview 3: it is one run, with network during the
+build and with the same Rust toolchain download as in the runs above, and the compiler is
+still not verified.
+
 ## Run two programs with proofs
 
 Bazelisk 1.31.0 ran Bazel 9.3.1 in batch mode. Both targets used their

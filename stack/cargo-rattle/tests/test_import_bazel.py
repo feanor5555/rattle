@@ -126,6 +126,13 @@ open("touched", "w").close()
         self.assertFalse((self.root / "touched").exists())
         self.assertFalse(self.manifest.exists())
 
+    def test_a_target_with_a_reserved_crate_name_is_skipped(self):
+        self.library("valid", 'rattle_library(name="use_tools")')
+        self.library("other", 'rattle_library(name="use")')
+        crates, err = self.preview()
+        self.assertEqual(set(crates), {"use_tools"})
+        self.assertIn("//other:use", err)
+
     def test_a_package_in_a_folder_called_target_is_named(self):
         self.library("real", 'rattle_library(name="real")')
         self.library("tools/target", 'rattle_library(name="hidden")')

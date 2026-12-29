@@ -609,21 +609,41 @@ def _owners_list(value, where):
     return value
 
 
+# The seven core std crates: reserved names, not available as crate names (#706 / #893).
+_CORE_STDCRATES = frozenset(["access", "alloc", "core", "global", "heap", "os", "std"])
+
+# A valid crate name: lowercase letter, then lowercase letters/digits/underscores.
+_CRATE_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
+
+
 def _crate_ok(crate, name):
-    """crates.bzl: a crate is named `CRATE`, or `CRATE_` and more lowercase letters, digits and underscores,
-    where `CRATE` is the package name with dashes turned into underscores."""
-    prefix = name.replace("-", "_")
-    return crate == prefix or (crate.startswith(prefix + "_") and _CRATE_TAIL.fullmatch(crate[len(prefix) + 1:]) is not None)
+    """RFC 0000 (#965, #972): a crate name matches `[a-z][a-z0-9_]*` (<= 64 chars), is not a
+    Windows device name or one of the seven core std crates (when distinct from the package's own
+    name, which `check_name` already guards), and if it contains `___`, must begin with this
+    package's normalized name followed by a non-empty suffix without leading/trailing `_` or `__`."""
+    if not _CRATE_NAME.fullmatch(crate) or len(crate) > 64:
+        return False
+    own_crate = name.replace("-", "_")
+    if crate != own_crate and (crate in _WINDOWS_DEVICES or crate in _CORE_STDCRATES):
+        return False
+    if "___" in crate and crate != own_crate:
+        if not crate.startswith(own_crate + "___"):
+            return False
+        tail = crate[len(own_crate) + 3:]
+        if not tail or tail.startswith("_") or tail.endswith("_") or "__" in tail:
+            return False
+    return True
 
 
 def _crates(value, name, where):
     if type(value) is not list or not value or any(type(it) is not str for it in value):
         raise refuse("crates-form", "%s: `crates` has to be a list of one or more crate names" % where)
-    prefix = name.replace("-", "_")
+    own_crate = name.replace("-", "_")
     for crate in value:
-        if len(crate) > 64 or not _crate_ok(crate, name):
-            raise refuse("crates-form", "%s: the crate %s has to be named %s, or %s and more lowercase letters, digits and underscores" % (
-                where, q(crate), q(prefix), q(prefix + "_")))
+        if not _crate_ok(crate, name):
+            raise refuse("crates-form", "%s: the crate %s has to be lowercase letters, digits and underscores "
+                "starting with a letter (at most 64 characters), not a Windows device or core std crate, "
+                "and if it uses `___` must start with %s" % (where, q(crate), q(own_crate)))
     if value != sorted(set(value)):
         raise refuse("crates-form", "%s: `crates` has to be sorted, with no name twice" % where)
     return value

@@ -13,9 +13,11 @@ has run. `Controls` plants each fault in the check itself and shows that its tes
 Run: python3 -m unittest discover -s tests -v
 """
 
+import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,7 +29,7 @@ from pathlib import Path
 from unittest import mock
 
 from test_build import Base, make_compiler, write
-from test_cargo_rattle import _cwd, cargo_rattle, run_cargo_rattle
+from test_cargo_rattle import SCRIPT, _cwd, cargo_rattle, run_cargo_rattle
 
 LIBRARY = ["core", "os", "access", "global", "alloc", "heap", "std"]
 LIB_DEPS = {"core": [], "os": ["core"], "global": ["core"], "access": ["core", "os"],
@@ -100,6 +102,8 @@ class Exec:
         # `contract-list` proves nothing and is not a step, so it is kept apart from `calls`
         self.lists = []  # each such command
         self.foreign = {}  # {crate: the foreign functions that the compiler names}
+        self.reads = {}  # {crate: the files that the compiler says it read beside the root, from its folder}
+        self.includes = {}  # {crate: the same for `include_str!` and `include_bytes!`}
         self.list_ends = None  # None: a whole list; "refused", "nothing" or "cut": no list that counts
 
     def __call__(self, command, cwd, env, what):
@@ -109,8 +113,11 @@ class Exec:
                 return 1, "", "error: no list\n"
             if self.list_ends != "nothing":
                 crate = command[command.index("--crate-name") + 1]
-                lines = [{"reason": "function", "version": 1, "path": name, "implementation": "foreign"}
-                         for name in self.foreign.get(crate, [])]
+                root = Path(command[-1])  # the real one writes its folder with `/` too, and the rest as it is asked for
+                files, included = ([root.parent.as_posix() + "/" + name for name in names.get(crate, [])] for names in (self.reads, self.includes))
+                lines = [{"reason": "crate", "version": 1, "files": [{"path": name} for name in [root.as_posix()] + files], "included_files": included}]
+                lines += [{"reason": "function", "version": 1, "path": name, "implementation": "foreign"}
+                          for name in self.foreign.get(crate, [])]
                 if self.list_ends != "cut":
                     lines.append({"reason": "contracts-finished", "version": 1})
                 path = Path(command[command.index("--output") + 1])
@@ -178,6 +185,22 @@ class ProveBase(Base):
         return self.run_in(folder, "prove", "--compiler", str(self.compiler), *extra)
 
 
+class Texts(unittest.TestCase):
+    def test_the_hash_of_a_file_is_of_all_of_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for size in (0, 1, (1 << 18) + 1, (9 << 20) + 1):
+                data = bytes(range(251)) * (size // 251 + 1)
+                file = Path(folder) / str(size)
+                file.write_bytes(data[:size])
+                self.assertEqual(cargo_rattle._hash_file(file), hashlib.sha256(data[:size]).hexdigest())
+
+    def test_whether_a_disk_ignores_case_is_what_the_disk_does(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("prove", "123"):  # by a name without letters nothing can be said
+                (Path(folder) / name).mkdir()
+                self.assertEqual(cargo_rattle._ignores_case(Path(folder) / name), name == "prove" and (Path(folder) / "PROVE").exists())
+
+
 class TwoAtOnce(ProveBase):
     """The theorem of a crate's tests runs beside the next step: see `Prove.run_two`."""
 
@@ -222,6 +245,19 @@ class TwoAtOnce(ProveBase):
                     mock.patch.object(cargo_rattle, "_default_threads", lambda: threads), \
                     mock.patch.object(cargo_rattle, "_memory_left", lambda: left):
                 self.assertEqual(self.room_for_two(), room)
+
+    def test_on_windows_memory_is_what_is_free_and_can_be_committed(self):
+        for said in ([5, 3], [3, 5]):
+            with self.subTest(said), mock.patch.object(cargo_rattle, "IS_WINDOWS", True), \
+                    mock.patch.object(cargo_rattle, "_windows_memory_left", lambda: list(said)):
+                self.assertEqual(cargo_rattle._memory_left(), 3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows is asked")
+    def test_windows_says_how_much_memory_is_left(self):
+        for left in cargo_rattle._windows_memory_left():
+            self.assertEqual(left % 4096, 0)  # whole pages, so it is no number of another field
+            self.assertTrue(16 << 20 < left < 1 << 46, left)
+        self.assertEqual(len(cargo_rattle._windows_memory_left()), 2)
 
     def test_a_refusal_of_either_step_stops_the_proof_and_the_tests_are_told_first(self):
         self.beside(True)
@@ -377,6 +413,117 @@ class Steps(ProveBase):
         self.assertEqual(theorems, ["%s.theorem" % n for n in LIBRARY] + ["app.theorem"])
         self.assertEqual(len(self.exec.words(4, "--bodies")), len(LIBRARY) + 1)
         self.assertTrue((pkg / "target" / "prove" / "bin" / "app").is_file())
+
+
+class WindowsVerdict(ProveBase):
+    """A `prove` on Windows is about the program for Linux, and each yes says so: nobody may take it for the `.exe`."""
+    windows = True
+
+    def test_the_text_says_which_program_it_is_about(self):
+        pkg = self.package(self.work / "p", {"app": ("bin", ["std"], {})})
+        for words in ((), ("-q",)):
+            status, _, err = self.prove(pkg, *words)
+            self.assertEqual(status, 0, err)
+            self.assertRegex(err, r"Proved `app` .* for x86_64-linux, not for Windows\n")
+            self.assertRegex(err, r"the proved program \S+, which runs on Linux\n")
+            self.assertIn("No proof covers a program for Windows (`.exe`)", err)
+
+    def test_a_no_says_nothing_of_a_program(self):
+        self.exec.fail_on = "theorem"
+        status, _, err = self.prove(self.package(self.work / "p", {"app": ("bin", ["std"], {})}))
+        self.assertEqual(status, 101, err)
+        self.assertNotIn("this proof is about", err)
+
+    def test_on_linux_it_is_the_program_that_build_makes(self):
+        with mock.patch.object(cargo_rattle, "IS_WINDOWS", False):
+            compiler = make_compiler(self.tmp / "linux")
+            make_kit(compiler)
+            status, _, err = self.run_in(self.package(self.work / "p", {"app": ("bin", ["std"], {})}),
+                                         "prove", "--compiler", str(compiler))
+        self.assertEqual(status, 0, err)
+        self.assertNotIn(".exe", err)
+
+    def test_a_package_without_a_kit_is_refused(self):
+        shutil.rmtree(self.kit)
+        status, _, err = self.prove(self.package(self.work / "p", {"app": ("bin", ["std"], {})}))
+        self.assertEqual((status, self.exec.calls), (1, []), err)
+        self.assertIn("this compiler package for Windows has no proof kit", err)
+        self.assertIn(cargo_rattle._NO_KIT_FIX, err)
+        self.assertNotIn(cargo_rattle.LINUX_PACKAGE, err)  # its `rattle` does not run here
+
+
+class LineEnds(ProveBase):
+    def test_no_text_is_written_with_the_line_ends_of_the_system(self):
+        """The compiler refuses a CR in a .antt file, and Windows writes one where nobody says `newline`."""
+        found, looked = [], 0
+        for script in ("cargo-rattle", "fill.py", "starter.py", "make-prove-kit.py", "replay-prove-kit.py"):
+            for node in ast.walk(ast.parse(PACKER.with_name(script).read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+                words = [a.value for a in node.args + [k.value for k in node.keywords if k.arg == "mode"] if isinstance(a, ast.Constant)]
+                writes = name == "write_text" or name in ("open", "fdopen") and any(
+                    re.fullmatch(r"[wax]\+?t?|r\+t?", str(w)) for w in words)
+                looked += writes
+                if writes and not any(k.arg == "newline" for k in node.keywords):
+                    found.append("%s:%d" % (script, node.lineno))
+        self.assertEqual(found, [])
+        self.assertTrue(looked, "no call was found, so this says nothing")
+
+    def test_the_proof_that_prove_writes_for_a_program_beside_its_library_has_none(self):
+        pkg = self.package(self.work / "p", {"sift": ("lib", ["std"], {"src/main.rt": "fn main() {}\n"})})
+        status, _, err = self.prove(pkg)
+        self.assertEqual(status, 0, err)
+        read = [p for p in (pkg / "target/prove/in").rglob("*.antt")]
+        self.assertTrue(read, "none was written, so this says nothing")
+        self.assertEqual([p for p in read if b"\r" in p.read_bytes()], [])
+
+
+class LongCommands(unittest.TestCase):
+    """Windows starts no command line of 32,767 characters, so such a step gets its words from a file."""
+
+    def started(self, words, windows=True):
+        """What stands for the command [`rattle.exe`, *WORDS], and the bytes of its file of words."""
+        with mock.patch.object(cargo_rattle, "IS_WINDOWS", windows):
+            with cargo_rattle._startable(["rattle.exe"] + words, "proof of `app`") as command:
+                if command[1:] == words:
+                    return None
+                self.assertEqual(command[0], "rattle.exe")
+                self.assertEqual(len(command), 2)
+                self.assertTrue(command[1].startswith("@"), command[1])
+                file = Path(command[1][1:])
+                text = file.read_bytes()
+        self.assertFalse(file.exists())
+        return text
+
+    def test_only_a_command_that_is_too_long_gets_a_file(self):
+        longest = 32766 - len("rattle.exe ")
+        self.assertIsNone(self.started(["a" * longest]))
+        self.assertEqual(self.started(["a" * (longest + 1)]), b"a" * (longest + 1) + b"\n")
+        self.assertIsNone(self.started(["a" * 100000], windows=False))
+
+    def test_a_character_outside_the_first_plane_counts_twice(self):
+        self.assertIsNone(self.started(["\U0001f600" * 16000]))
+        self.assertIsNotNone(self.started(["\U0001f600" * 16384]))
+
+    def test_each_word_is_a_line_as_it_is(self):
+        words = ["theorem", "--antt", "a b=c d.antt", "@x", '"', "\u00e4", "b" * 40000]
+        self.assertEqual(self.started(words), "".join(w + "\n" for w in words).encode("utf-8"))
+
+    def test_a_word_that_is_no_line_is_refused(self):
+        for word in ("", "a\nb", "a\rb", "a\0b", "a\udc80"):
+            with self.subTest(word=word), self.assertRaises(SystemExit) as stop:
+                self.started([word, "b" * 40000])
+            self.assertIn("cannot stand in a file of words", str(stop.exception.code))
+
+    def test_a_compiler_that_knows_no_file_of_words_is_named(self):
+        long = ["rattle.exe", "b" * 40000]
+        with mock.patch.object(cargo_rattle, "IS_WINDOWS", True), \
+                mock.patch.object(cargo_rattle, "_prove_wait", lambda *_: (1, "", "usage: rattle STEP\n")):
+            with self.assertRaises(SystemExit) as stop:
+                cargo_rattle._prove_exec(long, ".", {}, "proof of `std`")
+            self.assertIn("needs a newer compiler package", str(stop.exception.code))
+            self.assertEqual(cargo_rattle._prove_exec(long[:1] + ["a"], ".", {}, "x")[0], 1)
 
 
 class ConstantsOfDependencies(ProveBase):
@@ -735,19 +882,6 @@ class Refusals(ProveBase):
         write(pkg / "crates/sift/proofs/helper.rt", "x")
         self.prove_refused(pkg, "may have only .antt files")
 
-    def test_windows_has_nothing_to_prove_with(self):
-        with mock.patch.object(cargo_rattle, "IS_WINDOWS", True):
-            got, out, err = self.run_in(self.lib(), "prove", "--compiler", str(self.compiler))
-        self.assertNotEqual(got, 0)
-        self.assertNotIn("Proved", err)
-
-    def test_on_windows_prove_asks_for_no_package_and_no_compiler_first(self):
-        with mock.patch.object(cargo_rattle, "IS_WINDOWS", True), \
-             mock.patch.object(cargo_rattle, "locate_compiler", return_value=None):
-            got, out, err = self.run_in(self.work, "prove")
-        self.assertNotEqual(got, 0)
-        self.assertIn("`prove` is for Linux only", err)
-
     def test_check_kit_alone_says_only_that_the_files_are_whole(self):
         got, out, err = self.run_in(self.work, "prove", "--check-kit", "--compiler", str(self.compiler))
         self.assertEqual(got, 0, err)
@@ -900,15 +1034,9 @@ class Hardening(ProveBase):
         self.exec.say_on = ("theorem", "note: this build checks no proof, so nothing in it is proved.\n")
         self.prove_refused(pkg, "said that it checks no proof", status=101)
 
-    # Windows has no `fcntl`, and `prove` takes no lock there. The test puts a stand-in for it in `sys.modules`,
-    # which gets as far as `os.O_NOFOLLOW`, that Windows does not have: a fault of the test, not of `prove`.
-    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "the lock is taken only where os.O_NOFOLLOW and fcntl are")
     def test_a_second_command_in_the_same_target_folder_is_refused(self):
         pkg = self.two_files()
-        fake = mock.Mock()
-        fake.LOCK_EX, fake.LOCK_NB = 2, 4
-        fake.flock.side_effect = BlockingIOError("held")
-        with mock.patch.dict("sys.modules", {"fcntl": fake}):
+        with mock.patch.object(cargo_rattle, "_lock_now", side_effect=BlockingIOError("held")):
             self.prove_refused(pkg, "another `cargo rattle prove` is running")
         self.assertEqual(self.exec.calls, [])
 
@@ -1097,7 +1225,7 @@ class ChangedAndPutBack(ProveBase):
 
         self.run_with(change)
 
-    @unittest.skipIf(os.name == "nt", "Windows keeps a folder's times when it is renamed; `prove` runs on Linux")
+    @unittest.skipIf(os.name == "nt", "Windows keeps a folder's times when it is renamed")
     def test_the_folder_itself(self):
         def change(out):
             os.rename(out, out.parent / "aside")
@@ -1168,6 +1296,27 @@ class Packer(unittest.TestCase):
         done, out = self.pack("--allow-newer-sources", before=old)
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_a_cache_that_could_have_made_the_results_is_refused(self):
+        for name, line in (("user.bazelrc", "build --disk_cache=/home/x/.cache/rattle/bazel\n"),
+                           ("user.bazelrc", "build --remote_cache=grpc://x\n"),
+                           ("common.bazelrc", "common --remote_cache=http://x\n")):
+            with self.subTest(name=name, line=line):
+                def with_cache():
+                    # Only the file this case names holds a cache: the other is removed first, or a
+                    # common.bazelrc case would find the user.bazelrc of the case before it and pass
+                    # even if common.bazelrc were never read.
+                    for rc in ("user.bazelrc", "common.bazelrc"):
+                        (self.root / rc).unlink(missing_ok=True)
+                    write(self.root / name, line)
+                done, out = self.pack(before=with_cache)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("sets a cache", done.stderr)
+                self.assertFalse((out / "KIT.json").exists())
+
+    def test_a_cache_turned_off_with_tools_cache_does_not_stop_it(self):
+        done, out = self.pack(before=lambda: write(self.root / "user.bazelrc", "build --jobs=4\n# tools/cache.py: last line\n"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_a_step_of_a_crate_that_is_not_proved_is_refused(self):
         for word in ("--lossy-casts", "--checks", "--unproved"):
             with self.subTest(word):
@@ -1226,8 +1375,8 @@ class Controls(ProveBase):
         pkg = self.package(self.work / "q", {"sift": ("lib", ["std"], {})})
         real = cargo_rattle.Prove.run_step
 
-        def no_check(self, argv, cwd, what, outputs):
-            return real(self, argv, cwd, what, [])
+        def no_check(self, argv, cwd, what, outputs, lint_flags=None):
+            return real(self, argv, cwd, what, [], lint_flags=lint_flags)
 
         with mock.patch.object(cargo_rattle.Prove, "run_step", no_check):
             got, out, err = self.prove(pkg)

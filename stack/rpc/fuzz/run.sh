@@ -47,9 +47,12 @@ rustc --edition 2024 --crate-type rlib --crate-name ws -C opt-level=2 -C debug-a
     $coverage -L "$out" --extern compress="$out/libcompress.rlib" --extern http="$out/libhttp.rlib" \
     "$here/../../ws/src/lib.rs" -o "$out/libws.rlib"
 # shellcheck disable=SC2086
+rustc --edition 2024 --crate-type rlib --crate-name datetime -C opt-level=2 -C debug-assertions -C overflow-checks \
+    $coverage "$here/../../datetime/src/lib.rs" -o "$out/libdatetime.rlib"
+# shellcheck disable=SC2086
 rustc --edition 2024 --crate-type rlib --crate-name server -C opt-level=2 -C debug-assertions -C overflow-checks \
     $coverage -L "$out" --extern http="$out/libhttp.rlib" --extern http2="$out/libhttp2.rlib" --extern runtime="$out/libruntime.rlib" \
-    "$here/../../server/src/lib.rs" -o "$out/libserver.rlib"
+    --extern datetime="$out/libdatetime.rlib" "$here/../../server/src/lib.rs" -o "$out/libserver.rlib"
 # shellcheck disable=SC2086
 rustc --edition 2024 --crate-type rlib --crate-name session -C opt-level=2 -C debug-assertions -C overflow-checks \
     $coverage -L "$out" --extern crypto="$out/libcrypto.rlib" --extern http="$out/libhttp.rlib" \

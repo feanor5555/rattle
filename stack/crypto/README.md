@@ -917,7 +917,7 @@ the same run. That is a tenth: there is no SIMD.
 
 `gcm::tests::speed` measures the three:
 
-    STACK_OUT=out STACK_RUSTFLAGS="-C opt-level=3" stack/test.sh crypto
+    STACK_OUT=$PWD/out STACK_RUSTFLAGS="-C opt-level=3" stack/test.sh crypto
     out/crypto-tests --ignored gcm::tests::speed --nocapture
 
 At `ca179581d`, on an x86-64 desktop (6 cores, 16 GB, Windows 11, rustc 1.97.1) that was in use, two runs:

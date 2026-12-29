@@ -8,7 +8,7 @@ from native.Bool use eqb, ltb
 from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
 from a64.Word use Word, field, isZero, msb, sext, shl, wadd, wmul, wnot, wrap, wsub
-from a64.Insn use Instr, addImm, addReg, addsImm, addsReg, andReg, andsReg, b, bCond, bl, cbnz, cbz, eorReg, ldp, ldr, movK, movZ, orrReg, ret, stp, str, subImm, subReg, subsImm, subsReg
+from a64.Insn use Instr, addImm, addReg, addsImm, addsReg, andReg, andsReg, b, bCond, bl, cbnz, cbz, eorReg, ldp, ldr, movK, movZ, orrReg, ret, stp, str, subImm, subReg, subsImm, subsReg, ubfm
 from a64.State use Flags, mkFlags, State, nextPc, readMem, readReg, readRegSP, writeMem, writeReg, writeRegSP
 
 -- NZCV of `a + b + cin`: C is the carry out, V is set when both operands have one sign and the result the other.
@@ -39,7 +39,13 @@ pairOffset imm7 = wmul (sext 7 imm7) 8
 abbrev pub branchIf : Bool → State → Word → Option State
 branchIf t s target = some (cond t (record s { pc = target }) (nextPc s))
 
+-- The unsigned case of A64.Exec.bitfield. When imms is below immr the low bits move up.
+abbrev pub unsignedField : Word → ℕ → ℕ → Word
+unsignedField w immr imms =
+  cond (ltb imms immr) (shl (field w 0 (imms + 1)) (64 - immr)) (field w immr (imms - immr + 1))
+
 abbrev pub exec : State → Instr → Option State
+exec s (ubfm rd rn immr imms) = some (writeReg (nextPc s) rd (unsignedField (readReg s rn) immr imms))
 exec s (movZ rd imm hw) = some (writeReg (nextPc s) rd (shl (imm % 65536) (hw * 16)))
 exec s (movK rd imm hw) =
   some (writeReg (nextPc s) rd (bit_or (bit_and (readReg s rd) (wnot (shl 65535 (hw * 16)))) (shl (imm % 65536) (hw * 16))))

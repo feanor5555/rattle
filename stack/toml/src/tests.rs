@@ -538,6 +538,21 @@ fn a_key_is_found_again_in_a_table_of_any_size() {
 }
 
 #[test]
+fn a_dotted_key_returns_to_its_table_after_the_index_grows() {
+    let mut text = String::new();
+    for i in 0..20 {
+        text.push_str(&format!("t{i}.a = {i}\n"));
+    }
+    for i in (0..20).rev() {
+        text.push_str(&format!("t{i}.b = {i}\n"));
+    }
+    let doc = ok(&text);
+    for i in 0..20 {
+        assert_eq!(doc.get_integer(&format!("t{i}.b")), Some(i));
+    }
+}
+
+#[test]
 fn limits_are_enforced() {
     // Input size.
     let big = "#".repeat(MAX_SIZE + 1);

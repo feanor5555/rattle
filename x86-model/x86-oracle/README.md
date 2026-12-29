@@ -1,23 +1,25 @@
 # The x86 model against a processor
 
-Runs x86-64 instructions, one or a few in a row, on the processor of this machine and in the Lean model, and compares
-the exception, the status flags, the registers, the vector registers, RIP and 80 bytes of memory after them. Anyone can
-run it, and the report names the processor. Issue [#137](https://github.com/rattle-foundation/rattle/issues/137).
+Runs x86 instructions, one or a few in a row, in 64-, 32- and 16-bit code, on the processor of this machine and in the
+Lean model, and compares the exception, the status flags, the registers, the vector registers, RIP and 80 bytes of
+memory after them. Anyone can run it, and the report names the processor. Issue
+[#137](https://github.com/rattle-foundation/rattle/issues/137).
 
     lake build                                          # in x86-model/x86-oracle/
-    python3 compare.py                                  # 500 cases for each form, seed 1
+    python3 compare.py                                  # 500 cases for each form, 250 in 32- and 16-bit code, seed 1
     python3 compare.py --form sar_i --count 5000 --seed 7
-    python3 plant.py                                    # 38 planted bugs in the model, all must be found
+    python3 plant.py                                    # 53 planted bugs in the model, all must be found
     python3 plant.py --part 1/3                         # the first of each three
 
-It needs Lean (through elan), Python 3.10 or later and a C compiler that takes GNU assembly (`gcc` or `clang`),
-on Linux or Windows. `plant.py` also needs a processor with AVX and AVX2, and leaves out seven
-bugs if it has no AVX-512. On Windows, git must check out symbolic links, since parts of the model are links.
+It needs Lean (through elan), Python 3.10 or later and a C compiler that takes GNU assembly (`gcc` or `clang`), on Linux
+or Windows. `plant.py` also needs a processor with AVX and AVX2, and leaves out seven bugs if it has no AVX-512, and
+ten where 32- and 16-bit code does not run. On Windows, git must check out symbolic links, since parts of the model
+are links.
 
 | File | Contents |
 |---|---|
 | `cpu.c` | Sets the flags, registers and memory, runs the instructions of a case, and prints them after it |
-| `Main.lean` | Decodes the same bytes with the model, runs them in 64-bit user mode, and prints what it allows |
+| `Main.lean` | Decodes the same bytes with the model, runs them as a user program, and prints what it allows |
 | `Checks.lean` | Checks `Main.lean` itself where no case can show a mistake, each time it is built |
 | `compare.py` | Makes the cases, runs both, compares, and reports by form |
 | `plant.py` | Checks that a wrong model is noticed, and that the forms with several instructions notice some too |
@@ -47,7 +49,7 @@ that it gives. `--unreached` names the others too, and `./.lake/build/bin/x86-or
       4-5                                 185 cases: add_ri
       ...
 
-The total also counts the rules of 16- and 32-bit code, of APX, of system instructions and of the other vendor. How many
+The total also counts the rules of APX, of system instructions and of the other vendor. How many
 are reached depends on the features of the processor.
 
 A case that has several instructions counts once for each rule, and a case that the model has no answer for counts for
@@ -60,7 +62,7 @@ instruction's meaning ran.
 ## What is compared
 
 Whether the instruction raises an exception and which, all six status flags, all 16 registers, RIP, and 80 bytes of
-memory, for 32 mnemonics in 139 forms and in 8, 16, 32 and 64 bits. `--list` names the forms.
+memory, for 32 mnemonics in 139 forms of 64-bit code and in 8, 16, 32 and 64 bits. `--list` names the forms.
 
 | Forms | Operands |
 |---|---|
@@ -124,13 +126,47 @@ differ may be either. The report counts the cases where that is so for more than
 memory 57`). No instruction in a row writes the registers that addresses are made from, so each address is known when
 the case is made.
 
+## 32- and 16-bit code
+
+Every form is there two more times, for code of these sizes: `add_rr_32`, `add_rr_16`, and `sse_0f_32` for
+[vectors](#vectors). So are these, for what
+64-bit code has not:
+
+| Forms | Instructions |
+|---|---|
+| `inc_short` `dec_short` | with the register in the opcode, 40 to 4F |
+| `add_ri82` `add_mi82` and so on | the opcode 82, which does the same as 80 |
+| `daa` `das` `aaa` `aas` `aam` `aad` | on decimal digits; `aam` by 0 raises #DE |
+| `salc` `sahf` `lahf` | on AL or AH and the flags |
+| `push_seg` `pusha` `popa` | with 16 or 32 bits |
+| `bound` | raises #BR if a register is outside of two limits in memory, and is often at one of them |
+| `arpl_rr` `arpl_mr` | on two selectors |
+| `into` | only with OF clear, where it does nothing |
+
+The program itself is 64-bit code. For such a case it makes two segments in its local table with `modify_ldt`, goes to the
+code by a far jump, and comes back by another. The code segment starts 32 KB before the code, and the one for data and
+the stack at the first of the two pages, so RIP and addresses are offsets that differ from what they stand for. The
+second has 64 KB, and its stack is at SP in 16-bit code and at ESP in 32-bit code. An address may have 16 or 32 bits in
+both, and a jump may cut RIP to 16 bits. A case has 8 registers of 32 bits, and the comparison also sees whether their
+upper halves and R8 to R15 stay 0. Only that of RSP is left out, since an interrupt may change it: on the way back to a
+16-bit stack, Linux leaves a part of an address of its own there.
+
+This needs Linux, and a kernel that lets programs make such segments. Elsewhere the report says that it is left out.
+
+The manual lets PUSH of a segment register with 32 bits write all of them or only the lower half, and AMD's lets AAA and
+AAS carry from AL into AH or not. The case then has to end in one of the ways that the model has, as a whole.
+
+With vectors, such code can name 8 registers, and the case has all 16 or 32, since the others have to stay as they are.
+Some bits of a VEX or EVEX prefix belong to register numbers above 7, and the processor ignores them here. Some cases
+have one of these changed.
+
 ## Vectors
 
 These cases are not written by hand. `x86-oracle encodings` lists each way to encode an instruction with MMX, SSE, VEX or
 EVEX in the opcode maps, by prefix, W, vector length and digit, if CPUID reports its features. The forms `mask_` are the
 VEX instructions that work on the masks of AVX-512. `compare.py` fills in the opcode, registers or memory, and a
-constant. There are at least 8 cases for each encoding, or one for each 50 of `--count`. That includes BMI, AES, SHA and
-the like, as far as they are written that way.
+constant. There are at least 8 cases for each encoding, or one for each 50 of `--count`, and half as many in 32- and
+16-bit code. That includes BMI, AES, SHA and the like, as far as they are written that way.
 
 A case has MXCSR, all 32 vector registers of 512 bits and the 8 masks, and these are compared too. So an SSE instruction
 has to keep the bits above 128, and one with VEX to clear them. Without AVX-512 it is the lower 256 bits of 16
@@ -178,10 +214,12 @@ VFIXUPIMM may treat its exceptions as masked. VREDUCE and VSCALEF may flag one m
 
 ## What is not
 
-RSP as an operand, FS and GS, every exception but that of a division and those of vectors above, far jumps, 16- and
-32-bit code, and the order of memory accesses. So a jump to an address that is not canonical, which faults, is left
-out, and so is one with the prefix 66: AMD then cuts RIP to 16 bits, where no program can have code. That LOCK is
-atomic can't be seen either, since nothing else uses the memory. The model starts from the decoded bytes, and each
+RSP as an operand, FS and GS, every exception but that of a division, of BOUND and those of vectors above, far jumps, and
+the order of memory accesses. So a jump to an address that is not canonical, which faults, is left out, and so is one
+with the prefix 66 in 64-bit code: AMD then cuts RIP to 16 bits, where no program can have code. That LOCK is atomic
+can't be seen either, since nothing else uses the memory. In 32- and 16-bit code there is no access
+beyond the end of a segment, and nothing that loads a segment register. The model runs it in long mode, not in the
+protected or real mode of a 32-bit system. The model starts from the decoded bytes, and each
 address is its own translation, so its fetch and its page walks are not reached.
 
 Of vectors, that is AMX and APX. Nor are x87 instructions, or the pointers to the last one of these. No case has vectors

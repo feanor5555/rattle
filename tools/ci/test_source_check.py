@@ -111,6 +111,11 @@ class Choice(unittest.TestCase):
         for path in ("antt/lib/src/List.antt", "rattle/bootstrap/steps.sh", "tools/ci/source_check.py"):
             self.assertTrue(any(path == f or f.endswith("/**") and path.startswith(f[:-2]) for f in filters), path)
 
+    def test_the_workflow_compares_with_the_main_that_it_merges_into(self):
+        text = (ROOT / ".github/workflows/source-build.yml").read_text(encoding="utf-8")
+        self.assertIn('if [ "$EVENT" = pull_request ]; then which=(--base "$(git rev-parse HEAD^1)"); else which=(--all); fi', text)
+        self.assertNotIn("pull_request.base.sha", text)
+
     def test_the_generated_crates_are_crates_of_the_build(self):
         # By the whole label: a target that is renamed in its BUILD file would silently stop matching.
         steps = (ROOT / "rattle/bootstrap/steps.sh").read_text(encoding="utf-8")

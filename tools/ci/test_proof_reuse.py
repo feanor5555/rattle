@@ -64,6 +64,16 @@ class Graph(unittest.TestCase):
         for path, kind in (("antt/crates/a/src/lib.rs", "antt_crates"), ("stack/a/src/lib.rs", "stack_crates")):
             self.assertEqual(compare(path)["groups"][kind], {"units": 4, "reused": 1, "coarse": 0})
 
+    def test_inputs_outside_the_crate_trees(self):
+        texts = {**BUILD, "stack/test.sh": BUILD["stack/test.sh"].replace("a:a:", "http:a:"),
+                 "antt/crates/a/Cargo.toml": '[package]\nname = "antt-cli"'}
+        for path, group in [("docs/templates/project-yaml/TODO.yaml", "antt_crates"),
+                            ("rattle/examples/http/grammar/src/Cases.antt", "stack_crates"),
+                            ("rattle/examples/http/grammar/src/Grammar.antt", "stack_crates")]:
+            with self.subTest(path=path):
+                g = reuse.compare(set(texts), texts, [path])["groups"][group]
+                self.assertEqual(g, {"units": 4, "reused": 1, "coarse": 1})
+
     def test_global_inputs(self):
         for path in ("antt/crates/a/src/lib.rs", "antt/lib/src/Std.antt", "rattle/compiler/source.rt",
                      "rattle/library/core/lib.rt", "rattle/tests/defs.bzl", "x86-model/Model.lean",

@@ -132,6 +132,18 @@ class Arguments(unittest.TestCase):
             self.assertEqual(cargo_rattle._ignored_attributes(file, 4), (False, b"", "slow"))
             self.assertEqual(cargo_rattle._ignored_attributes(file, 9), (True, b'a "b"', None))
 
+    def test_an_ignored_test_is_read_in_the_file_that_the_build_took(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write(folder, {"src/lib.rt": "mod ffi;\n", "src/ffi.rt": "#[test]\n#[ignore = \"slow\"]\nfn a() {}\n",
+                           "src/ffi.windows.rt": "#[test]\n#[ignore = \"no network\"]\nfn a() {}\n"})
+            target = argparse.Namespace(crate=argparse.Namespace(name="tiny", root=folder / "src/lib.rt", folder=folder),
+                                        tests=[("1", "ffi::a", "ignored", b"")])
+            for windows, reason in ((True, "no network"), (False, "slow")):
+                with self.subTest(windows=windows), mock.patch.object(cargo_rattle, "IS_WINDOWS", windows):
+                    self.assertEqual(cargo_rattle._ignored_of(argparse.Namespace(folder=folder), target),
+                                     {"ffi::a": (False, b"", reason)})
+
 
 # A compiler that writes each file it is asked for. `test-list` answers with the file `list` beside the
 # root, and `link` writes a script that ends with the status that the test's id ends in.

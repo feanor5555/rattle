@@ -43,13 +43,31 @@ same (b2 i) b0 = false
 same (b2 i) (b1 j) = false
 same (b2 i) (b2 j) = same i j
 
-abbrev lookup : Bin → Formula → Option Clause
-lookup i [] = none
-lookup i (e ∷ db) = cond (same i e.0) (some e.1) (lookup i db)
+-- The clauses by identifier. The digits of an identifier, least first, lead
+-- to its clause, so the cost of a lookup is the length of the numeral.
+pub data Index : Type 0 where
+  leaf : Index
+  node : Option Clause → Index → Index → Index
 
-abbrev erase : Bin → Formula → Formula
-erase i [] = []
-erase i (e ∷ db) = let rest = erase i db in cond (same i e.0) rest (e ∷ rest)
+abbrev lookup : Bin → Index → Option Clause
+lookup i leaf = none
+lookup b0 (node c l r) = c
+lookup (b1 i) (node c l r) = lookup i l
+lookup (b2 i) (node c l r) = lookup i r
+
+-- Storing 'none' deletes. A clause replaces an older one of the same name.
+abbrev store : Bin → Option Clause → Index → Index
+store b0 c leaf = node c leaf leaf
+store (b1 i) c leaf = node none (store i c leaf) leaf
+store (b2 i) c leaf = node none leaf (store i c leaf)
+store b0 c (node old l r) = node c l r
+store (b1 i) c (node old l r) = node old (store i c l) r
+store (b2 i) c (node old l r) = node old l (store i c r)
+
+-- The first of several entries with one identifier counts.
+abbrev index : Formula → Index
+index [] = leaf
+index (e ∷ db) = store e.0 (some e.1) (index db)
 
 -- The trail lists literals known false. Remove these from a hinted clause.
 abbrev member : Literal → Clause → Bool
@@ -78,7 +96,7 @@ abbrev visit : Option Clause → Clause → Bool → (Clause → Bool) → Bool
 visit none trail last k = false
 visit (some c) trail last k = advance (reduce_clause trail c) trail last k
 
-abbrev pub rup : Formula → List Bin → Clause → Bool
+abbrev rup : Index → List Bin → Clause → Bool
 rup db [] trail = false
 rup db (i ∷ ids) trail = visit (lookup i db) trail (last_hint ids) (rup db ids)
 
@@ -90,14 +108,17 @@ pub data Proof : Type 0 where
   add : Bin → Clause → List Bin → Proof → Proof
   delete : Bin → Proof → Proof
 
+abbrev replay : Index → Proof → Bool
+replay db stop = false
+replay db (finish ids) = rup db ids []
+replay db (add i c ids rest) = rup db ids c && replay (store i (some c) db) rest
+replay db (delete i rest) = replay (store i none db) rest
+
 abbrev pub verify : Formula → Proof → Bool
-verify db stop = false
-verify db (finish ids) = rup db ids []
-verify db (add i c ids rest) = rup db ids c && verify ((i, c) ∷ db) rest
-verify db (delete i rest) = verify (erase i db) rest
+verify db p = replay (index db) p
 
 -- Soundness. Only the test on literals needs a proof of equality.
--- Any choice of an existing clause, or removal of clauses, is safe.
+-- Any choice of a stored clause is safe, so no fact about identifiers is needed.
 same_eq : (i j : Bin) → same i j ≡ true → i ≡ j
 same_eq b0 b0 h = refl
 same_eq b0 (b1 j) h = absurd (false≢true h)
@@ -118,10 +139,6 @@ sign_eq false false h = refl
 choose : {A : Type 0} (a b : Bool) → (a || b) ≡ true → (a ≡ true → A) → (b ≡ true → A) → A
 choose true b h f g = f refl
 choose false b h f g = g h
-
-select : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → P x → P y → P (cond b x y)
-select P true x y h k = h
-select P false x y h k = k
 
 mod _ (v : Valuation) where
   member_false : (x : Literal) (ys : Clause) → Denied v ys → member x ys ≡ true → ¬ (v x.0 ≡ x.1)
@@ -150,16 +167,28 @@ mod _ (v : Valuation) where
   Found none = Unit
   Found (some c) = ¬ Denied v c
 
-  lookup_sat : (i : Bin) (db : Formula) → Sat v db → Found (lookup i db)
-  lookup_sat i [] s = tt
-  lookup_sat i (e ∷ db) s =
-      select Found (same i e.0) (some e.1) (lookup i db) s.0 (lookup_sat i db s.1)
+  abbrev Holds : Index → Type 0
+  Holds leaf = Unit
+  Holds (node c l r) = Found c × Holds l × Holds r
 
-  erase_sat : (i : Bin) (db : Formula) → Sat v db → Sat v (erase i db)
-  erase_sat i [] s = tt
-  erase_sat i (e ∷ db) s =
-      let ih = erase_sat i db s.1 in
-      select (Sat v) (same i e.0) (erase i db) (e ∷ erase i db) ih (s.0, ih)
+  lookup_holds : (i : Bin) (db : Index) → Holds db → Found (lookup i db)
+  lookup_holds i leaf s = tt
+  lookup_holds b0 (node c l r) s = s.0
+  lookup_holds (b1 i) (node c l r) s = lookup_holds i l s.1
+  lookup_holds (b2 i) (node c l r) s = lookup_holds i r s.2
+
+  store_holds :
+      (i : Bin) (c : Option Clause) (db : Index) → Found c → Holds db → Holds (store i c db)
+  store_holds b0 c leaf h s = (h, tt, tt)
+  store_holds (b1 i) c leaf h s = (tt, store_holds i c leaf h tt, tt)
+  store_holds (b2 i) c leaf h s = (tt, tt, store_holds i c leaf h tt)
+  store_holds b0 c (node old l r) h s = (h, s.1, s.2)
+  store_holds (b1 i) c (node old l r) h s = (s.0, store_holds i c l h s.1, s.2)
+  store_holds (b2 i) c (node old l r) h s = (s.0, s.1, store_holds i c r h s.2)
+
+  index_holds : (db : Formula) → Sat v db → Holds (index db)
+  index_holds [] s = tt
+  index_holds (e ∷ db) s = store_holds e.0 (some e.1) (index db) s.0 (index_holds db s.1)
 
   -- The continuation refutes every denied trail it accepts.
   abbrev Refutes : (Clause → Bool) → Type 0
@@ -189,16 +218,21 @@ mod _ (v : Valuation) where
   visit_sound (some c) t last k ih s h d =
       advance_sound (reduce_clause t c) t last k ih (λ f. s (restore t c d f)) h d
 
-  rup_sound : (db : Formula) (ids : List Bin) → Sat v db → Refutes (rup db ids)
+  rup_sound : (db : Index) (ids : List Bin) → Holds db → Refutes (rup db ids)
   rup_sound db [] s t = λ h d. false≢true h
   rup_sound db (i ∷ ids) s t =
       visit_sound (lookup i db) t (last_hint ids) (rup db ids) (rup_sound db ids s)
-        (lookup_sat i db s)
+        (lookup_holds i db s)
+
+  replay_sound : (db : Index) (p : Proof) → replay db p ≡ true → Holds db → ⊥
+  replay_sound db stop h s = false≢true h
+  replay_sound db (finish ids) h s = rup_sound db ids s [] h tt
+  replay_sound db (add i c ids rest) h s =
+      let ok = (and-eq-true_iff (rup db ids c) (replay (store i (some c) db) rest)).0 h in
+      replay_sound (store i (some c) db) rest ok.1
+        (store_holds i (some c) db (rup_sound db ids s c ok.0) s)
+  replay_sound db (delete i rest) h s =
+      replay_sound (store i none db) rest h (store_holds i none db tt s)
 
 pub sound : (db : Formula) (p : Proof) → verify db p ≡ true → (v : Valuation) → Sat v db → ⊥
-sound db stop h v s = false≢true h
-sound db (finish ids) h v s = rup_sound v db ids s [] h tt
-sound db (add i c ids rest) h v s =
-    let ok = (and-eq-true_iff (rup db ids c) (verify ((i, c) ∷ db) rest)).0 h in
-    sound ((i, c) ∷ db) rest ok.1 v (rup_sound v db ids s c ok.0, s)
-sound db (delete i rest) h v s = sound (erase i db) rest h v (erase_sat v i db s)
+sound db p h v s = replay_sound v (index db) p h (index_holds v db s)

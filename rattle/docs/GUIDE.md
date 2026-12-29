@@ -209,7 +209,7 @@ This adds a goal named `prove`, and later goals can use it as `known.prove`. It 
 
 To prove something about a loop, you give it an invariant, which is a fact that holds on every iteration. To prove that a loop or recursive function terminates, you give it a measure, which is a number that always decreases. Both go in [`proofs/Invariants.antt`](../tests/programs/vec/app/proofs/Invariants.antt), and the reference has [a full example](REFERENCE.md#a-loop).
 
-For a simple loop, `cargo rattle prove --fill` (Linux only) can guess the invariant, and `cargo rattle strength` says whether the contract of a `pub fn` allows only one result ([your first proof](FIRST-PROOF.md#5-a-loop-and-its-invariant) shows both).
+For a simple loop, `cargo rattle prove --fill` can guess the invariant, and `cargo rattle strength` says whether the contract of a `pub fn` allows only one result ([your first proof](FIRST-PROOF.md#5-a-loop-and-its-invariant) shows both).
 
 Code that uses raw pointers needs [a handwritten proof](BY_HAND.md) in separation logic, which is much more work. For now, this is also true of [some safe code](../compiler/proving/derivation/README.md#when-you-prove-by-hand).
 

@@ -47,3 +47,8 @@ pub mod SumFixedExitSym
 pub mod LoopGen
 pub mod SumFixedTheorem
 pub mod SpAlign
+pub mod Ubfm
+pub mod WrapAdd
+pub mod WrapMain
+pub mod WrapFolded
+pub mod WrapReturn

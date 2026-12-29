@@ -204,7 +204,7 @@ class Workflows(unittest.TestCase):
         report = text[text.index("\n  report:\n"):]
         self.assertIn(" unproved,", report[:report.index("steps:")])
 
-    def test_the_night_looks_for_a_pull_request_first_and_takes_at_most_eight_slots(self):
+    def test_the_night_looks_for_a_pull_request_first_and_runs_at_most_eight_tests_and_proofs_at_once(self):
         text = self.nightly()
         self.assertIn("tools/ci/lanes.py busy", text)
         self.assertIn("--workflow ci.yml --prefix rattle/ --prefix antt/", text)

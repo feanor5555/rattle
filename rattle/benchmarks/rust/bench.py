@@ -15,7 +15,9 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = ["sha256", "sieve", "matmul", "nbody", "sort", "wordcount", "binary_trees", "numbers",
-            "csv_sales", "lz77", "glob_match", "par_sort"]
+            "csv_sales", "lz77", "glob_match", "par_sort", "json_query", "http_headers", "ini_merge",
+            "formula", "huffman", "delta_rle", "invoice_sort", "radix_sort", "merge_logs", "lru_cache",
+            "routes", "inverted_index", "line_diff", "utf8_words", "lu_solve", "sobel", "fft", "prefix_trie"]
 PROGRAM_CPUS = {"par_sort": 4}
 LIBS = "core,os,access,heap,global,alloc,std"
 V3 = "-C target-cpu=x86-64-v3"
@@ -245,6 +247,7 @@ class Bench:
 
     def compare_outputs(self, key, variants, scale, progs):
         """Every build of a program must print the same bytes; they are written down. Nothing is timed here."""
+        expected = {}
         for p in progs:
             outs = {}
             for v in variants:
@@ -255,6 +258,8 @@ class Bench:
             if first[0] != 0 or any(x != first for x in outs.values()):
                 raise SystemExit(f"outputs differ or fail for {p}: { {v: (c, o[:80]) for v, (c, o) in outs.items()} }")
             self.res["outputs"][f"{key}/{p}"] = first[1].decode("utf-8")
+            expected[p] = first[1]
+        return expected
 
     def run_stage(self, key, variants, scale, programs=None):
         progs = programs or self.programs
@@ -268,18 +273,28 @@ class Bench:
         for v, p in combos:
             if not os.path.exists(self.build_cmd(v, p)[2]):
                 self.build_once(v, p)
-        self.compare_outputs(key, variants, scale, progs)
-        for v, p in combos:                      # warm-up
-            for _ in range(self.a.warmup):
-                timed([self.build_cmd(v, p)[2]] + self.run_args(scale, p), pin=pins[p])
+        expected = self.compare_outputs(key, variants, scale, progs)
+
+        def checked(v, p, phase, perf=False):
+            # timed waits with wait4: a pipe could fill before the child exits.
+            # Only the child's writes, not file setup or comparison, are timed.
+            with tempfile.TemporaryFile() as out:
+                r = timed([self.build_cmd(v, p)[2]] + self.run_args(scale, p), stdout=out, pin=pins[p], perf=perf)
+                if r["status"] != 0:
+                    raise SystemExit(f"{key} {phase}: {v} {p} exited with {r['status']}")
+                out.seek(0)
+                if out.read(len(expected[p]) + 1) != expected[p]:
+                    raise SystemExit(f"{key} {phase}: {v} {p} output differs from the untimed run")
+                return r
+
+        for v, p in combos:
+            for i in range(self.a.warmup):
+                checked(v, p, f"warm-up {i + 1}")
         samples = {f"{v}/{p}": [] for v, p in combos}
         for rnd in range(self.a.runs):
             self.rng.shuffle(combos)
             for v, p in combos:
-                r = timed([self.build_cmd(v, p)[2]] + self.run_args(scale, p), pin=pins[p], perf=self.perf and self.a.perf)
-                if r["status"] != 0:
-                    raise SystemExit(f"run failed {v} {p}")
-                samples[f"{v}/{p}"].append(r)
+                samples[f"{v}/{p}"].append(checked(v, p, f"round {rnd + 1}", self.perf and self.a.perf))
             self.log(f"{key}: round {rnd + 1}/{self.a.runs}")
         for k, s in samples.items():
             self.res[key][k] = {"samples": s, "summary": summarize(s)}

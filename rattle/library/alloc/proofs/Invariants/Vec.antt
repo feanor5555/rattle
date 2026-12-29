@@ -4,14 +4,14 @@
 -- The loops of `vec` and `slice.rt`.
 from RattleGenerated.Prelude use ThisTarget
 mod Vec {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.alloc.crate.given {𝓁} as asked_for
 from Rattle.alloc.specs.Extracting use ChoosesIn, Sorting
 from Rattle.alloc.specs.Lemmas.Clearing use Clears
 from Rattle.alloc.specs.Lists use ExtendsSoFar, concat, dedup_onto, joined, repeated
 from Rattle.alloc.specs.Retaining {𝓁} use RetainsChanged
 from Rattle.alloc.specs.Runs use IsRun, KeepsAround, Runs, run
-from Rattle.alloc.specs.Vec use Makes, Retains
+from Rattle.alloc.specs.Vec use All, Makes, Retains
 from Rattle.core.specs.Lemmas.Traits.Clone use HasCloned
 from Rattle.core.specs.Traits.Clone use AreClones, Relation, or_itself
 from Rattle.core.specs.Traits.Iterator.Ending use IsFinite, endless
@@ -102,6 +102,20 @@ vec-extending-extended g = record {
 abbrev pub vec-extending-extended-loop-items-bound :
     (g : _) → asked_for.vec-extending-extended-loop-items-bound-given g
 vec-extending-extended-loop-items-bound _ = endless
+
+-- The output followed by the rows left to read is the whole input.
+-- Inside a row, account for just the elements left in that row.
+abbrev pub vec-growing-impl-Vec-T-N-into_flattened :
+    (g : _) → asked_for.vec-growing-impl-Vec-T-N-into_flattened-given g
+vec-growing-impl-Vec-T-N-into_flattened g = record {
+  loop-array = λ now.
+      (now.all ++ concat (λ row. row) now.array-iterator ≡ concat (λ row. row) now.args.self)
+      × (length now.all + length now.array-iterator * g.N ≡ length now.args.self * g.N)
+      × All {0} now.array-iterator (λ row. length row ≡ g.N);
+  loop-element = λ now.
+      (now.all ++ now.element-iterator ≡ now.all-initial ++ now.element-iterator-initial)
+      × (length now.all + length now.element-iterator ≡ length now.all-initial + g.N);
+}
 
 abbrev pub vec-replacing-fill : (g : _) → asked_for.vec-replacing-fill-given g
 vec-replacing-fill g = record {

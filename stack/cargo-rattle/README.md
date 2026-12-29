@@ -11,7 +11,7 @@ $ cargo rattle new NAME         # start a package in a new folder (init: in this
 $ cargo rattle import-bazel     # make Rattle.json from a Bazel project's BUILD files
 $ cargo rattle run [-- ARGS]    # build the program with its dependencies, and run it
 $ cargo rattle build            # build, with no proofs (also: check, clean)
-$ cargo rattle prove            # prove the package's contracts, with the compiler package's proof kit (Linux only)
+$ cargo rattle prove            # prove the package's contracts for x86_64-linux, with the compiler package's proof kit
 $ cargo rattle pack [FOLDER]    # make NAME-VERSION.zip; print its sha256
 $ cargo rattle add URL          # download, check sha256, write the dependency entry
 $ cargo rattle add NAME[@VERSION]    # write the entry that the index has for a package
@@ -119,6 +119,8 @@ ends in `Proved` at once ([Prove a package](#prove-a-package)). `new PATH --lib`
 are there (it writes `proofs/Lib.antt` only where it also writes the source, and never over a `proofs/` that exists): without `--bin` or `--lib` it goes by `src/` (a lone `lib.rt` or `lib.rs` makes a
 library, a lone `main.*` or neither file a program, both is refused). A package name is lowercase letters, digits, `-` and `_`, starting with a letter (`--name` gives one
 when the folder's name is not). The crate of `my-app` is `my_app`, as in Cargo.
+The compiler reserves `crate`, `extern`, `self`, `super` and `use`. In a folder called
+`use`, for example, run `cargo rattle init --name use-tools`.
 
 **For coding agents.** `new` and `init` also write `AGENTS.md` (what Rattle is, the loop `check`, `prove`, `status`,
 the three mistakes that everybody makes, and the rule not to weaken a contract to get a `Proved`), and `CLAUDE.md`
@@ -350,10 +352,10 @@ the report was made. Tests: `tests/test_try.py`, with a stand-in compiler.
 command or page that mends it. It looks at Python, the system, the compiler (found as `build` finds it,
 and started), the standard library, the proof kit (read as `prove` reads it), free memory, AVX2 (Linux),
 a C compiler, AnTT, the toolchain and the home folder. Then it makes a new package in a temporary folder
-and builds, runs and proves it, which takes about 15 seconds. On Windows the proof is left out, and the
-line says so: proofs need Linux, and WSL 2 has not been tried.
+and builds, runs and proves it, which takes about 15 seconds. A package for Windows without a proof kit leaves
+the proof out, and the line says so.
 
-The exit status is 0 when there is no error, so a machine that passes can build, run and (on Linux) prove
+The exit status is 0 when there is no error, so a machine that passes can build, run and (with a proof kit) prove
 a new package; a warning (no C compiler, little memory) does not stop that. It is 101 otherwise.
 `--quick` leaves the trial package out, and `--json` prints the same lines for a tool.
 
@@ -400,8 +402,8 @@ proof  NOT PROVED  changed since the proof: hello::double
 - `proof` says whether the files are still those that `cargo rattle prove` proved (`PROVED`), or
   `NOT PROVED`, with the functions that state a contract and changed since the last proof (found by
   their lines, so a neighbor's comment may name one too), or the reason that `status` gives. `--prove`
-  runs `cargo rattle prove` beside the watch after 3 seconds without a save, and a save stops it (Linux
-  only: nothing models Windows). A library alone gets no verdict: its line stays `NOT PROVED`, and says
+  runs `cargo rattle prove` beside the watch after 3 seconds without a save, and a save stops it. On
+  Windows the line names the target, because the proof is not about the `.exe`. A library alone gets no verdict: its line stays `NOT PROVED`, and says
   so when the proof found nothing open.
 - `--run` builds and runs the program after a check without errors (stopped after 10 seconds or by the
   next save); `--test` runs `cargo rattle test`. Each shows its own line (`run`, `test`) and the last
@@ -442,6 +444,42 @@ traits come from `std/contracts.jsonl` of the compiler package. A package withou
 each line that lacks some says `"clauses_complete": false`. The exit status is 0, 101 when the compiler refuses
 the package, and 1 when it could not run.
 
+## Edit a handwritten proof
+
+With a Linux compiler package that includes `--antt-lsp` and the proof kit, set the language server for
+`proofs/*.antt` to `cargo rattle antt-lsp` (stdio), starting in the package directory. For several crates
+pass `--crate NAME`. Use the matching compiler package, not a standalone AnTT installation.
+
+The editor never downloads a dependency. For a package with a URL, run `cargo rattle build` once
+and pass the same `--target-dir` to both commands if you use one. The editor checks the archive
+in `target/packages/` against the manifest's SHA-256 and unpacks a private copy. It doesn't use or
+replace the build's unpacked sources.
+
+Try [operations](../../rattle/tests/programs/operations). Copy `src/` and `proofs/` into a fresh directory
+and put this `Rattle.json` beside them:
+
+```json
+{"name":"operations","version":"0.1.0","crates":{"operations":{"path":".","deps":["std"]}}}
+```
+
+Open `proofs/Lib.antt`. Hover over `goals.main`, `main-contract` or `src.main`: the compiler supplies
+the modules, not `antt-project.json`. Change `result ≡ 7` to `result ≡ 8` in `src/main.rt` and save.
+The unchanged proof now fails. Undo and save again to clear the error.
+
+The edited proof is checked as you type. Its imports come from saved files. Saving a source, spec or
+proof replaces the compiler worker and reopens the buffers, including unsaved text. The editor skips
+Emacs lock and autosave files, Vim swaps and `~` backups. `prove` still checks the folder strictly.
+
+Generation has 90 seconds by default, including interfaces and contracts of dependencies.
+For a large crate try `cargo rattle antt-lsp --startup-timeout 300`. On timeout or a lost
+worker the editor reports the problem and retries once. A later failure gets its own retry
+once the replacement has reopened the proofs. If it keeps crashing on the same buffer,
+save a proof to try again. A failed generation never answers from the old program.
+
+A generated definition need not have a file to jump to. The server is for the ordinary crate,
+not `ForTests` or separate `Impls` files.
+It writes no theorem or proof record. Run `cargo rattle prove` for a verdict.
+
 ## Prove a package
 
 `build` and `run` prove nothing. `cargo rattle prove` does: it checks every contract and proof of the package
@@ -457,6 +495,15 @@ $ cargo rattle prove
 note: this rests on this compiler's own checker, which is not itself verified, and on the logic and the standard
 library's proofs, which are taken from the proof kit, which was checked when it was made.
 ```
+
+**On Windows** `prove` checks the same thing: the program for `x86_64-linux`. Nothing models Windows, so no proof covers a
+`.exe`, also not the one that `build` makes of the same package, and each `Proved` says so. A file `NAME.windows.rt` is no module of
+the proof. The compiler package has to be one for Windows with a `prove/` folder. `prove` asks the compiler
+by which name it read each source file, and refuses if Linux finds nothing by that name: `mod geo;` where the file is `Geo.rt`, or an
+`include_str!` whose path has a `\`. So it does for `Rattle.json`, for the folders of a crate, and for the `path` of a package,
+unless that is a whole path, as `C:/dep`. (In a symbolic link a `\` is taken as `/`, because git writes it so on Windows.) An `include_str!` in a comment
+counts too, because the compiler reads its file. One file is not compared: that of a `mod` which a macro writes, if the file's own
+`#![cfg]` leaves it out. `prove` reads the whole proof kit each time, which takes a second or two.
 
 `prove` runs no tests, and a `#[test]` that fails need not stop a proof, since a proof speaks of the stated
 contracts; run `cargo rattle test`. (A `#[total]` test in `src/` is proved not to panic; one in `tests/` is not.) Where the package has tests, `prove` says how many `#[test]` functions it did not
@@ -525,6 +572,21 @@ to a few dozen extra runs, gives up after 300 seconds (`--fill-seconds`), finds 
 nothing for a package that is proved as it is. It needs `fill.py` beside `cargo-rattle`, it copies no package that
 holds a link, and it does not go with `--message-format json`.
 
+For `while left < right` with a local `right`, it can try `left ≤ right` and the distance
+`right - left`. If the loop moves the upper end it also tries to bound it by its value on
+entry. The same idea works for a countdown to a lower limit, including `while n != 0`.
+The checker must prove that the bounds hold initially and after each turn, and that the
+distance strictly decreases whenever the loop continues. A bound alone says nothing about
+the contents of the part of a slice already searched. If the postcondition describes all
+indices `i < result` and all indices `result ≤ i`, `--fill` can try those claims for
+`i < left` and `right ≤ i`, leaving the middle undecided. A failed guess adds no assumption.
+
+A loop can also test whether a whole block fits: `while size - offset >= chunk` or
+`while 4 <= size - offset`. The guess is `offset ≤ size` and the distance `size - offset`.
+The same guess works for a slice length, as in `while text.len() - end > 32`.
+The bound keeps the subtraction safe even on the last test. Advancing by zero doesn't prove
+progress, and advancing by five when only four fit can break the bound.
+
 If AnTT reaches its step limit, use `cargo rattle prove --step-limit COUNT` to change the budget for
 each proof task. `COUNT` is a positive integer less than 2^64. Without the option, each task has
 50 million steps. The budget also applies to proof steps rerun by `--recheck`. `--check-kit` does not
@@ -581,7 +643,8 @@ broken by: `clamp` (src/lib.rt:9), the `ensures`: I ran clamp(0, 1, 2): it retur
 
 What speaks there is the run, not the prover's numbers. A build without proofs checks each index, sum, division and shift
 as it runs, so on numbers that make a sum overflow the line says that the function panics. If the clause holds for the run, the line says that the numbers
-are no run of the program and that the facts lack something that the code never does; if `prove` cannot compute the
+are no run of the program and that the facts lack something that the code never does. On Windows it runs the program for Windows and says so: the
+proof is about the one for Linux, which can do something else, as where a module has a `NAME.windows.rt`. If `prove` cannot compute the
 clause (a list, a signed number, a function of your crate), it says so and shows nothing as false. A run is made at most
 four times in one `prove`, and a build that fails leaves the first kind of line. A goal
 for which nothing finds values gets no line. `--no-values` prints the compiler's text as it was, and leaves `broken_by`
@@ -621,6 +684,7 @@ and `b`" may return 4294967295).
 ```sh
 cargo rattle strength                          # all your crates
 cargo rattle strength --function max --each    # one function, with its time
+cargo rattle strength --function max --examples
 ```
 
 | Verdict | Means |
@@ -630,7 +694,7 @@ cargo rattle strength --function max --each    # one function, with its time
 | `open` | Neither was shown, or the command can't handle it yet. The reason is printed |
 
 It works in a copy of the package in a temporary folder, so your package is not written to. It needs the compiler
-package with its proof kit (Linux only), and it does not prove your code: run `prove` for that.
+package with its proof kit, and it does not prove your code: run `prove` for that.
 
 **How.** To each copy it adds a function that calls yours twice with equal inputs and has to prove that both outcomes
 are equal. A caller knows nothing of a call but the callee's contract, so this is proved only if the contract fixes the
@@ -640,6 +704,18 @@ never `loose`. Every run also plants a function with a lax contract, and if that
 A `fixed` or a `loose` counts only once a trial proof of just its helpers succeeds, and once the same helpers with
 `False` to prove are refused. The compiler prints only the first 100 errors; when it leaves some out, the command asks
 again in smaller portions.
+
+**Examples.** For an integer result, `--examples` looks for up to three allowed answers and one that the
+contract rules out, all on the same input. For example, `x ≤ result` and `result ≤ 7` allow 5, 6 and 7 at
+`x = 5`. To rule out 0, a caller has to **prove** that the result cannot be 0. Failing to prove that 0 is
+allowed wouldn't show that.
+The postconditions might even be impossible on this particular input. The command only shows a
+ruled-out answer alongside an allowed one.
+
+This search needs extra proof runs. It tries a few numbers, not the whole type. It handles integer and
+boolean arguments by value or shared reference, without `spec` or `always` clauses. It doesn't run the function.
+With `--message-format json`, `examples` gives `inputs`, `allowed` and `excluded` (`null` if none was
+proved excluded). `examples` itself is `null` for an open verdict or an unsupported signature.
 
 **Loose on purpose.** Say so above the function, with a reason that the output shows:
 
@@ -652,8 +728,18 @@ pub fn halve(a: u32) -> u32
 `--deny-loose` ends with status 101 if a function is loose with no such line; `--message-format json` gives one object
 for each function.
 
+An input can be a `Result`, too. If only `Err(1)` meets `requires`, both proposed outcomes must keep the
+contract on `Err(1)`, not just on some error. This needs a payload the command can write in a clause.
+
+For `&mut [T]`, a witness can change the elements, not the length. For instance, a contract that promises only
+`length items.new ≡ length items.old` can allow both `[0]` and `[1]` for the same input `[0]`. If the only legal
+input is `[]`, there is no such pair.
+
 **Inputs of a type with private fields** are made by calling its public constructors (`#[total]`, with an `ensures`),
 as a program would. What the constructor's `ensures` says of the value is taken at its word: `prove` checks it.
+If a proposed outcome uses a constructor, `strength` also asks the compiler to prove that the two outcomes differ.
+For example, `Id::new(0)` and `Id::new(1)` may both give the same ID. If no pair can be told apart, the answer
+stays `open`.
 
 **Time.** A contract over a heavy spec (a cipher, say) can make one crate take minutes.
 
@@ -855,7 +941,7 @@ to others when the index is an address, and what the URL serves for the bot. Nei
 
 ## Status
 
-`cargo rattle status` lists each function of the package and says what stands behind it. On Windows, where nothing can be proved, every crate says that proofs need Linux. It reads the source and the files that `prove` left in `target/prove`, starts no compiler, and reads the source of a crate of ten thousand functions in well under a second. When a verdict is there to check, it also checks the compiler and the proof kit: the first time by their hashes, which takes a second or two, and later by the size and times of their files, from a seal that it keeps in your own folder (so it does not read them again; `cargo rattle prove --check-kit` and `doctor` read every file). `--all` adds the crates of dependencies, `--json` prints the same with `"format": 1`, and `cargo rattle build` ends with three lines that sum it up.
+`cargo rattle status` lists each function of the package and says what stands behind it. It reads the source and the files that `prove` left in `target/prove`, starts no compiler, and reads the source of a crate of ten thousand functions in well under a second. When a verdict is there to check, it also checks the compiler and the proof kit: the first time by their hashes, which takes a second or two, and later by the size and times of their files, from a seal that it keeps in your own folder (so it does not read them again; `cargo rattle prove --check-kit` and `doctor` read every file). Windows has no such seal, so there it reads them each time. `--all` adds the crates of dependencies, `--json` prints the same with `"format": 1`, and `cargo rattle build` ends with three lines that sum it up.
 
 The report starts with the proof target, which is always `x86_64-linux` (`--json`: `proof_target`). It also lists the files that replace a module for another target, which no verdict covers (`--json`: `unproved_files` of each crate). They are found by their ending (`.windows.rt`, `.arm64-macos.rt`, `.aarch64-linux.rt`), so a module that only such a file declares is not in the list.
 
@@ -874,7 +960,7 @@ Every proof rests on the compiler, the proof checker and the standard library's 
 
 What it cannot see, it says: a function that a macro writes is not listed (the crate's line counts the macros), and `#[test]` functions are counted apart. It does not say which functions the tests run, because nothing here runs them to find out.
 
-**When a verdict still stands.** File times lie (`cp -p`, `tar x`, `git stash`, `touch`, a clock that went back, an edit within one tick), so `status` never looks at them. When `prove` has made every verdict, it keeps a record in your own folder (`$CARGO_RATTLE_HOME/proved`, else `$XDG_CACHE_HOME/cargo-rattle/proved`, `%LOCALAPPDATA%\cargo-rattle\proved` on Windows, `~/.cache/cargo-rattle/proved`), under a name made from the project's absolute path, with the SHA-256 of each verdict, of every file that the proof read (the `.rt`, `.rs` and `.antt` files of `src/`, `specs/`, `lemmas/` and `proofs/` of each crate below the program, as the copies that the steps read held them, and the `Rattle.json` that names the crates, their dependencies and settings), of the compiler, and of the proof kit's `KIT.json`, which lists the sum of each file of the kit. `status` calls a program proved only if the record is whole and every one of those sums is the same now, with no file added or removed, and the compiler and kit found (`--compiler DIR`, as for `prove`) are the ones that made the verdict. Otherwise the program is `unproved` and the line names the first thing that differs. A missing, cut or damaged record means `unproved`. A file edited and changed back to the same bytes still stands, whatever its time. `target/prove/record.json` is a copy for people to read and never counts, and neither does any record that came with a project: a project cannot say that it is proved. The kept record is refused if its folder or file is a link, belongs to another user, can be written by others or leads into the project. So a project that was cloned, copied or moved to another path, or proved on another machine or by another user, is `unproved` with "not proved here: run `cargo rattle prove`". Where there is no home folder (a container run as a user without one), `prove` still proves and says that `status` has no place to remember it: set `CARGO_RATTLE_HOME` there too. CI that wants a proof to stand across jobs sets `CARGO_RATTLE_HOME` to a folder outside the project that its jobs share.
+**When a verdict still stands.** File times lie (`cp -p`, `tar x`, `git stash`, `touch`, a clock that went back, an edit within one tick), so `status` never looks at them. When `prove` has made every verdict, it keeps a record in your own folder (`$CARGO_RATTLE_HOME/proved`, else `$XDG_CACHE_HOME/cargo-rattle/proved`, `%LOCALAPPDATA%\cargo-rattle\proved` on Windows, `~/.cache/cargo-rattle/proved`), under a name made from the project's absolute path, with the SHA-256 of each verdict, of every file that the proof read (the `.rt`, `.rs` and `.antt` files of `src/`, `specs/`, `lemmas/` and `proofs/` of each crate below the program, as the copies that the steps read held them, and the `Rattle.json` that names the crates, their dependencies and settings), of the compiler, and of the proof kit's `KIT.json`, which lists the sum of each file of the kit. `status` calls a program proved only if the record is whole and every one of those sums is the same now, with no file added or removed, if Linux finds `Rattle.json` and the folders by the names that they have now (a disk that ignores case still finds `proofs` once it is `Proofs`), and if the compiler and kit found (`--compiler DIR`, as for `prove`) are the ones that made the verdict. Otherwise the program is `unproved` and the line names the first thing that differs. A missing, cut or damaged record means `unproved`. A file edited and changed back to the same bytes still stands, whatever its time. `target/prove/record.json` is a copy for people to read and never counts, and neither does any record that came with a project: a project cannot say that it is proved. The kept record is refused if its folder or file is a link, belongs to another user, can be written by others or leads into the project. So a project that was cloned, copied or moved to another path, or proved on another machine or by another user, is `unproved` with "not proved here: run `cargo rattle prove`". Where there is no home folder (a container run as a user without one), `prove` still proves and says that `status` has no place to remember it: set `CARGO_RATTLE_HOME` there too. CI that wants a proof to stand across jobs sets `CARGO_RATTLE_HOME` to a folder outside the project that its jobs share.
 
 ## Remove
 

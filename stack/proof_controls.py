@@ -24,7 +24,7 @@ Six kinds of change, in the bodies of functions and nowhere else:
     index     an index, the end of a range or the limit of a comparison off by one
     branch    a branch of an `if` that never runs, or an arm of a `match` left out
     swap      two operands or two neighboring arguments swapped
-    write     an assignment or a call made for its effect left out
+    write     an assignment (also at the end of a block) or a call made for its effect left out
     panic     the whole body is `panic!()`: does the contract say that the function returns at all?
 
 The last kind is asked of all functions of the crate at once, in one proof, since a contract is all that one function
@@ -169,6 +169,11 @@ def opens_antt(items):
     return bool(back) and back[-1].kind == "word" and back[-1].text in CLAUSES
 
 
+class _MacroTokens(list):
+    """These braces can hold a macro's own syntax, not a Rust block."""
+    __slots__ = ()
+
+
 def read(text):
     """The items of a file."""
     stack, items, i, space = [], [], 0, False
@@ -199,7 +204,9 @@ def read(text):
             continue
         if kind == "sign" and word in OPEN:
             stack.append((items, word, i, space))
-            items = []
+            invocation = len(items) >= 2 and items[-1].is_("!") and items[-2].kind == "word"
+            rules = len(items) >= 3 and items[-3].is_("macro_rules") and items[-2].is_("!")
+            items = _MacroTokens() if invocation or rules or isinstance(items, _MacroTokens) else []
         elif kind == "sign" and word in CLOSE:
             if not stack or OPEN[stack[-1][1]] != word:
                 raise Unreadable("line %d closes a bracket that isn't open" % (text.count("\n", 0, i) + 1))
@@ -341,6 +348,23 @@ def split(items, sign):
     return parts + ([part] if part else [])
 
 
+def _tail_assignment(part):
+    """A simple place followed by an assignment, not a binding, a match arm or a call returning a value."""
+    i = 1 if part[0].is_("*") else 0
+    if i >= len(part) or part[i].kind != "word" or part[i].text in STOPS:
+        return False
+    i += 1
+    while i + 1 < len(part):
+        if part[i].group("["):
+            i += 1
+        elif part[i].is_(".") and part[i + 1].kind in ("word", "number"):
+            i += 2
+        else:
+            return part[i].text in ASSIGN and not any(
+                part[k].is_(",", "=>") or part[k].text in ASSIGN for k in range(i + 1, len(part)))
+    return False
+
+
 class Planter:
     """Finds what can be changed in one file."""
 
@@ -386,7 +410,7 @@ class Planter:
         return True
 
     def statements(self, group):
-        """The statements in braces that end with `;`, without it."""
+        """Each statement with its last token. Without a `;`, leave a block's value alone unless it is an assignment."""
         part, i, items = [], 0, group.items
         while i < len(items):
             it = items[i]
@@ -396,13 +420,14 @@ class Planter:
                 part = []
             else:
                 part.append(it)
-                first = part[1] if part[0].kind == "life" and len(part) > 2 else part[0]
-                first = part[2] if part[0].kind == "life" and len(part) > 2 else first
+                first = part[2] if part[0].kind == "life" and len(part) > 2 else part[0]
                 after = items[i + 1] if i + 1 < len(items) else None
                 if it.group("{") and (first.is_(*BLOCKS) or len(part) == 1) and not (
                         after is not None and after.is_("else", ".", "?")):
                     part = []
             i += 1
+        if part and not isinstance(items, _MacroTokens) and _tail_assignment(part):
+            yield part, part[-1]
 
     def block(self, group):
         self.expressions(group.items)

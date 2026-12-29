@@ -836,7 +836,10 @@ class Suite(unittest.TestCase):
             "sequences": "dev",
         }
         self.assertEqual(list(suite["proofs"].keys()), list(expected_modes.keys()))
-        expected_prefix = ["bazel", "build", "--config=small-disk", "--define", "checked=off", "--noshow_progress", "--curses=no"]
+        # A benchmark measures a step as it runs now. A cache set in rattle/user.bazelrc (tools/cache.py) would hand it a
+        # kept result, so each proof turns the caches off for itself.
+        expected_prefix = ["bazel", "build", "--config=small-disk", "--disk_cache=", "--remote_cache=",
+                           "--define", "checked=off", "--noshow_progress", "--curses=no"]
         for name, proof in suite["proofs"].items():
             self.assertEqual(proof["cwd"], "rattle", name)
             self.assertEqual(proof["cmd"][:-1], expected_prefix, name)

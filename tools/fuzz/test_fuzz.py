@@ -112,7 +112,9 @@ class Generate(unittest.TestCase):
               "flow": ("let Some(q)", "while let Some(top)", "'a"), "exits": ("assert_eq!(v, v.wrapping_add(0))", "assert!(v == v,", "std::process::exit("),
               "recenums": ("enum RTree<T>", "RLst::Cons", "ex_eval("), "wheres": ("trait RShape", "wh_total(", "wh_apply("),
               "implargs": ("fn ia_adder", "impl FnMut", "&impl RDescribe"), "updates": ("struct RCfg", "..Default::default()", "..base.clone()"),
-              "threads": ("std::thread::spawn", "thread::scope", "mpsc::channel")}
+              "threads": ("std::thread::spawn", "thread::scope", "mpsc::channel"),
+              "niches": ("type Slot = Option<Option<std::num::NonZero", "Some(None) =>", "show_slot(slot.take())"),
+              "macros": ("macro_rules! weighted_sum", "$($term:expr),+", "weighted_sum!(base; base ")}
 
     def test_every_group_is_tested_and_a_group_alone_makes_its_constructs(self):
         self.assertEqual(sorted(self.GROUPS), sorted(generate.FEATURES))
@@ -154,23 +156,23 @@ class Generate(unittest.TestCase):
                 self.assertTrue(got.out or got.status == 101)
 
 
-# Seeds 0 to 9 with the hash of the program that tools/fuzz/generate.py wrote for each before the last ten groups were added (sha256 of the text, first 16 hex digits).
+# Seeds 0 to 9 before the edge groups were added (sha256 of the text, first 16 hex digits).
 BEFORE_THE_EDGE_GROUPS = {0: 'c012f5e5cce10c41', 1: '94a9bd2966295672', 2: 'b94328380baf3a74', 3: 'c1d80d6f566f7caf', 4: '5fdd910166b740bf', 5: 'c2e98fe309463aca', 6: 'db70d4435dc1ecc0', 7: 'c4395d656d4b7927', 8: 'f0989f5cc6be23f8', 9: '38a83b49bba2e556'}
 
 
 class EdgeGroups(unittest.TestCase):
     def test_a_seed_that_leaves_the_later_groups_out_makes_the_program_it_made_before(self):
         import hashlib
-        old_groups = generate.FEATURES[:-10]
+        old_groups = generate.BASE_FEATURES
         for seed, digest in BEFORE_THE_EDGE_GROUPS.items():
             self.assertEqual(hashlib.sha256(generate.generate(seed, old_groups).encode()).hexdigest()[:16], digest, seed)
 
-    def test_the_new_groups_are_the_last_ten_and_drawn_apart(self):
-        self.assertEqual(generate.FEATURES[-10:], generate.EDGE_FEATURES + generate.MORE_FEATURES)
+    def test_the_later_groups_are_drawn_apart(self):
         self.assertEqual(generate.EDGE_FEATURES, ["shifts", "casts", "tryops", "flow", "exits"])
         self.assertEqual(generate.MORE_FEATURES, ["recenums", "wheres", "implargs", "updates", "threads"])
         for seed in range(30):
-            self.assertEqual(generate.generate(seed, ["shifts", "casts"]), generate.generate(seed, ["shifts", "casts"]))
+            chosen = generate.Generator(seed).features
+            self.assertEqual(generate.generate(seed, chosen), generate.generate(seed), seed)
 
     def test_an_exit_code_comes_once_and_only_in_a_program_that_does_not_panic(self):
         for seed in range(120):
@@ -189,7 +191,8 @@ class Planted(unittest.TestCase):
     no other group, and not the base, writes the text that the fault looks for."""
 
     def test_no_other_group_writes_what_a_fault_looks_for(self):
-        self.assertEqual(len(plant.PLANTS), 20)
+        later = set(generate.FEATURES) - set(generate.BASE_FEATURES)
+        self.assertLessEqual(later, {group for group, _ in plant.PLANTS.values()})
         for other in [[]] + [[g] for g in generate.FEATURES]:
             for seed in range(25):
                 text = generate.generate(seed, other)

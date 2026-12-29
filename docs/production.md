@@ -36,7 +36,7 @@ Nobody has audited these proofs or the checker.
 | Platform | Today |
 |---|---|
 | Linux x86-64 with AVX2 | Compile, run and prove. Proofs reach the machine code |
-| Windows x86-64 | A compiler preview. Programs build, run and can be tested, with run-time checks; `prove` refuses |
+| Windows x86-64 | A compiler preview. Programs build, run and can be tested, with run-time checks. With a package that has a proof kit, `cargo rattle prove` proves the program for Linux, never the `.exe` |
 | macOS on Apple silicon | AnTT only. No compiler package |
 | Linux ARM64 and the others | See the [platform table](../README.md#platform-support) |
 
@@ -54,7 +54,7 @@ Nobody has audited these proofs or the checker.
 - `cargo rattle test` runs the `#[test]` functions of your package, without Bazel: those in `src/`, those in `tests/` and the doc tests. It proves nothing.
 - `cargo rattle prove` runs no tests, so run `cargo rattle test` as well. Of the packages that yours needs, it leaves out the `#[test]` functions and other `cfg(test)` code, and names a package that has tests or may have; `cargo rattle prove -p NAME` proves them too.
 - Keep the code you prove in a package of its own.
-- A contract or a proof means a build on Linux: there is no proof on Windows or macOS.
+- A proof is of the program for Linux. `cargo rattle prove` makes one on Linux, and [on Windows](../rattle/docs/windows.md#cargo-rattle-prove-on-windows) with a package that has a proof kit. There is none on macOS.
 
 **Trust.** Do not prove or build code from somebody you do not trust on a machine that matters: we do not defend against hostile source, dependencies or build files ([threat model](../rattle/docs/THREAT_MODEL.md)). Do not share AnTT's cache, Bazel's cache or the proof cache of `cargo rattle`. For a verdict that others rely on, run `cargo rattle prove --no-cache`.
 
@@ -95,6 +95,6 @@ Report them in private, through a [security advisory](https://github.com/rattle-
 | A service that faces the internet, on the HTTP and TLS code of `stack/` | No. That code is mostly unproved and unreviewed |
 | Secrets, payments, safety or anything whose failure hurts somebody | No |
 | A product that must build unchanged next year | No. Previews promise no compatibility |
-| Windows or macOS with a proof | No. Proofs are for Linux |
+| A proved program that runs on Windows or macOS | No. Proofs are of the program for Linux |
 
 The [threat model](../rattle/docs/THREAT_MODEL.md) is the longer version of all of this. If something here is wrong or missing, [open an issue](https://github.com/rattle-foundation/rattle/issues).

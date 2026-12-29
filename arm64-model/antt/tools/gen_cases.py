@@ -20,7 +20,7 @@ DEFAULT_SP = 0x300000001080
 SLOT = 0x200000000800
 # The mnemonics that `Exec.exec` answers for.
 IMPLEMENTED = {"movz", "movk", "mov", "add", "adds", "sub", "subs", "and", "ands", "orr", "eor", "cmp", "cmn", "tst",
-               "b", "bl", "ret", "cbz", "cbnz", "ldr", "str", "ldp", "stp"}
+               "b", "bl", "ret", "cbz", "cbnz", "ldr", "str", "ldp", "stp", "ubfm"}
 
 
 def registers(text):

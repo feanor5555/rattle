@@ -8,7 +8,7 @@
     python3 tools/ci/free_night.py install --url URL --sha256 HEX --out DIR [--github-output FILE]
     python3 tools/ci/free_night.py fuzz-shard --rattle BUILD --index I --out DIR [--date YYYY-MM-DD] [--minutes 50] ...
     python3 tools/ci/free_night.py fuzz-sum DIR [--release TAG] [--results "success failure ..."]
-    python3 tools/ci/free_night.py seeds [--date YYYY-MM-DD]
+    python3 tools/ci/free_night.py seeds [--date YYYY-MM-DD] [--github-output FILE]
 
 `queue` counts the runs of other workflows that wait for a runner and prints `go=false` when there are LIMIT or more: a
 night gives way to pull requests. A question that GitHub does not answer is said and counts as "go" (a night is not a guess
@@ -341,8 +341,20 @@ def interpreted(counts):
 def fuzz_sum(folder, release="", results="", expected=SHARDS):
     """(markdown, red) for the run: from every result.json below `folder`, and the job results that GitHub names."""
     rows = [json.loads(p.read_text("utf-8")) for p in sorted(Path(folder).rglob("result.json"))]
+    # Don't add a retry twice or silently combine ranges from two nights.
+    # An invalid batch has no meaningful total. Never quote the artifact text.
+    seen = set()
     total = collections.Counter()
     for r in rows:
+        shard = r["shard"]
+        if shard in seen or not 0 <= shard < expected:
+            return "## Nightly fuzz\n\nDuplicate or unexpected shard result.\n", True
+        seen.add(shard)
+        if r["date"] != rows[0]["date"]:
+            return "## Nightly fuzz\n\nShard results are from different dates.\n", True
+        if (r["first_seed"] != seed_start(datetime.date.fromisoformat(r["date"]), shard)
+                or not 0 <= r["seeds"] <= STRIDE or r["os"] != ("linux" if shard < LINUX_SHARDS else "windows")):
+            return f"## Nightly fuzz\n\nWrong seed range or platform for shard {shard}.\n", True
         total.update(r["counts"])
     kinds = collections.Counter()
     for key, n in total.items():
@@ -355,9 +367,10 @@ def fuzz_sum(folder, release="", results="", expected=SHARDS):
         gave_way = sorted(results.split()) == ["skipped", "skipped", "success"]
         lines += ["**No shard ran.** " + ("The queue was long, so this night gave way." if gave_way else "That is a fault of the night."), ""]
         return "\n".join(lines) + "\n", not gave_way
-    missing = sorted(set(range(expected)) - {r["shard"] for r in rows})
+    missing = sorted(set(range(expected)) - seen)
     unsampled = [r["shard"] for r in rows if r["os"] == "linux" and not interpreted(r["counts"])]
-    red |= bool(missing or unsampled or kinds["slow"] or any(r.get("status") != 0 for r in rows))
+    uncompiled = [r["shard"] for r in rows if not r["seeds"] or not compared(r)]
+    red |= bool(missing or unsampled or uncompiled or kinds["slow"] or any(r.get("status") != 0 for r in rows))
     seeds = sum(r["seeds"] for r in rows)
     lines += [f"**{seeds} programs, {compared({'counts': total})} builds compared with rustc's, {interpreted(total)} interpreter comparisons** "
               f"({kinds['same']} same, {kinds['differs']} differ, {kinds['crashed']} crashed, {kinds['refused']} refused, "
@@ -391,6 +404,8 @@ def fuzz_sum(folder, release="", results="", expected=SHARDS):
         lines += ["", "Missing shard results: " + ", ".join(map(str, missing)) + "."]
     if unsampled:
         lines += ["", "No interpreter comparison on Linux shards: " + ", ".join(map(str, unsampled)) + "."]
+    if uncompiled:
+        lines += ["", "No compiled comparison on shards: " + ", ".join(map(str, uncompiled)) + "."]
     return "\n".join(lines) + "\n", red
 
 
@@ -437,6 +452,7 @@ def main(argv=None):
     s.add_argument("--results", default="")
     z = sub.add_parser("seeds")
     z.add_argument("--date")
+    z.add_argument("--github-output")
     a = ap.parse_args(argv)
     if a.cmd == "queue":
         go, said = say_queue(a.repo, tuple(a.own), a.limit)
@@ -465,6 +481,7 @@ def main(argv=None):
     date = datetime.date.fromisoformat(a.date) if a.date else today()
     for shard in range(SHARDS):
         print(shard, "linux" if shard < LINUX_SHARDS else "windows", seed_start(date, shard))
+    write_outputs(a.github_output, {"date": date.isoformat()})
     return 0
 
 

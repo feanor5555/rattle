@@ -5,9 +5,9 @@
 //! No test here depends on who is faster: the clients send more than they are answered for, before the server can
 //! close or in greater number than the socket holds.
 
-use super::{answers, exchange, router, status, streams};
+use super::{answers, exchange, router, status, streams, undated};
 use crate::asynch::{drain, Gate};
-use crate::{accept_connections, discard, AsyncConfig, Call, Drain, Handler, Patience, Server, Shared, Stopper};
+use crate::{accept_connections, discard, AsyncConfig, Call, Drain, Handler, Next, Patience, Server, Shared, Stopper};
 use crate::{DRAIN_TIME, IDLE_TICK, MAX_BODY, MAX_CONNECTIONS, MAX_DRAIN, MAX_DRAINS, MAX_REQUESTS};
 use http::response::Response;
 use http::router::Router;
@@ -76,7 +76,7 @@ fn connect(address: SocketAddr) -> TcpStream {
 fn whole(client: &mut TcpStream, what: &str) -> String {
     let mut out = Vec::new();
     let end = client.read_to_end(&mut out);
-    let out = String::from_utf8_lossy(&out).into_owned();
+    let out = undated(&String::from_utf8_lossy(&out));
     assert!(end.is_ok(), "{what}: {end:?} after {out:?}");
     out
 }
@@ -194,9 +194,9 @@ fn accept_all(server: &Server, streams: Vec<TcpStream>, last: &dyn Fn(&Shared)) 
             io::Error::other("the script is done")
         })
     };
-    fn spawn(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    fn spawn(job: Box<dyn FnOnce() + Send>) -> io::Result<Next> {
         std::thread::spawn(job);
-        Ok(())
+        Ok(Next::Accept)
     }
     let patience = Patience { wait: Duration::ZERO, failures: 5 };
     let started = Instant::now();

@@ -27,6 +27,24 @@ The default run also includes these programs. To run a subset, pass `--only csv_
 | `lz77` | 400,000 HTTP log records | LZ77 round trip, original and compressed sizes and a rolling checksum |
 | `glob_match` | 600,000 ASCII paths | Count and sum of line numbers selected by four wildcard rules (`*` can cross directories) |
 | `par_sort` | 4 million millisecond timestamps | Four worker threads sort chunks, then the main thread merges, checks order and prints the count and a position-weighted checksum |
+| `json_query` | 120,000 JSON replies with four downloads each | Count and total bytes of completed downloads |
+| `http_headers` | 400,000 bodyless HTTP/1.1 requests | Request counts by host and method in sorted order |
+| `ini_merge` | 4,000 service sections with 32 defaults and 17 local entries each | Number of effective settings and sum of numeric values by key |
+| `formula` | 250,000 postfix formulas over three cell values | Sum of results before and after a cell edit |
+| `huffman` | 2 million readings from a skewed 16 symbol alphabet | Payload bits, restored count and checksum after a byte comparison |
+| `delta_rle` | 3 million cumulative 32 bit meter readings | Restored count, packed byte count and final meter value |
+| `invoice_sort` | 500,000 invoices with a customer, due day and balance in cents | Customer count and position weighted checksum of invoice numbers |
+| `radix_sort` | 2 million IPv4 source addresses from 256 subnets | Distinct address count, busiest address and packet count, sorted checksum |
+| `merge_logs` | Eight sorted service logs with 50,000 events each | Merged count, service switches and position weighted event checksum |
+| `lru_cache` | 3 million page references with a changing hot set | Hits and misses for a cache of 4,096 pages |
+| `routes` | 80,000 junctions with a connected ring and three extra roads per junction | Longest shortest distance and sum of distances weighted by junction |
+| `inverted_index` | 60,000 documents of 24 terms and 1,000 two term queries | Distinct document matches and sum of matching document numbers across queries |
+| `line_diff` | A 3,200 line file and a revision with insertions and deletions | Counts and sums of line numbers for a shortest edit script |
+| `utf8_words` | 1 million UTF-8 words with mixed scripts and separators | Whitespace separated word count, scalar count in words and longest word in scalars |
+| `lu_solve` | A 480 by 480 strictly diagonally dominant resistance matrix and voltage vector | Weighted sum of mesh currents rounded to microamps |
+| `sobel` | A 2,400 by 3,200 grayscale scan with a page border, text bars and noise | Strong edge count and bounding box, excluding the outer pixel ring |
+| `fft` | 512 frames of 1,024 signed samples at 8,192 Hz with a shared twiddle table | Frame count and position weighted sum of peak frequencies in Hz |
+| `prefix_trie` | 80,000 dictionary entries and 30,000 sequences of typed prefixes | Query count, misses and sum of matching dictionary entries |
 
 For warm-ups and timed runs, every build of `par_sort` uses the first four CPUs in the sorted list of allowed CPUs, or all of them if fewer are available. Each other program uses just the first CPU. The run table reports the CPU count for `par_sort`. In `results.json`, `environment.program_cpus` lists the CPU IDs for each program. With `--no-pin` the runner leaves affinity unchanged and records `null` for each program.
 
@@ -35,8 +53,8 @@ What it records: wall clock and CPU time (user plus system) of every run, from `
 What is compared, and when:
 
 - Before the builds are timed, all seven builds of every program (the two plain `rustc` builds too) run on a small input, and the script stops if two outputs differ.
-- Before each run stage is timed, the builds of that stage run on its input, with the same check.
-- "The fastest Rust" in the tables is the fastest of all five Rust builds whose run time is measured, the one with LTO included. The tables say which one it was.
+- Before timing execution, all variants in that stage must agree on the answer for its input. Every warm-up and measured run must then exit successfully and print those exact bytes. The child's writes to a temporary file are timed; creating and reading the file and comparing the bytes are not.
+- "The fastest Rust" in the tables is the fastest of all five Rust builds whose run time is measured, the one with LTO included. The tables say which one it was. If a selected program lacks a time for any of those builds or for Rattle, `report.py` names the missing measurement instead of leaving out the program or the build.
 - A ratio counts as a difference only when it is more than 10 percent away from 1 and also farther than the spread of both numbers in its row (`NO_DIFFERENCE` in `report.py`). The spread is the larger distance of the middle half of the runs from the median.
 - By default the proof is timed for `hello`, `spikes`, `sha256`, `nbody` and `wordcount`; the page names the programs that were not tried (`--proof-subjects ""` times all of them).
 

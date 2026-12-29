@@ -21,15 +21,19 @@ theorem is_boundary {ns : List Nat} {bs : List (BitVec 8)} {s t : State}
       exact h.2.1
     · contradiction
 
+/-- Preconditions shared by the ordinary and import-aware write replays. -/
+abbrev writeReady (n : Nat) (bs : List (BitVec 8)) (s : State) : Prop :=
+  s.pc = writeTarget ∧ s.code s.pc.toNat = none ∧ s.regs 0 = 1 ∧
+  s.sp.toNat % 16 = 0 ∧ 4096 ≤ s.sp.toNat ∧
+  (s.regs 1).toNat + bs.length ≤ 2^64 ∧
+  (s.regs 2).toNat = bs.length ∧ 0 < n ∧ n ≤ bs.length ∧ n ≤ 4 ∧ bytesMatch s bs
+
 def dynamicFinish : List Nat → List (BitVec 8) → State → Option State
   | [],bs,s =>
     if bs = [] ∧ s.pc = exitTarget ∧ s.code s.pc.toNat = none ∧ s.regs 0 = 0 ∧
        s.sp.toNat % 16 = 0 then some s else none
   | n::ns,bs,s =>
-    if s.pc = writeTarget ∧ s.code s.pc.toNat = none ∧ s.regs 0 = 1 ∧
-       s.sp.toNat % 16 = 0 ∧ 4096 ≤ s.sp.toNat ∧
-       (s.regs 1).toNat + bs.length ≤ 2^64 ∧
-       (s.regs 2).toNat = bs.length ∧ 0 < n ∧ n ≤ bs.length ∧ n ≤ 4 ∧ bytesMatch s bs then
+    if writeReady n bs s then
       seekBoundary (fun _ => true) 2048 (reply s (BitVec.ofNat 64 n)) >>=
         dynamicFinish ns (bs.drop n)
     else none
@@ -132,15 +136,73 @@ def replay (b : ByteArray) (w : Word) (plan : List Nat) : Option State := do
   let t ← readToWrite s w
   if checkLine t (sumOf w) then observedDynamic plan t else none
 
-theorem replay_sound {b : ByteArray} {w : Word} {plan : List Nat} {t : State}
-    (pass : replay b w plan = some t) :
-    TraceWith DynamicCompleted ReadMoves 7136 (Path 32768 (startup.map Prod.snd)) b w plan t := by
+private theorem replay_with
+    {completion : List Nat → List (BitVec 8) → State → State → Prop}
+    {b : ByteArray} {w : Word} {plan : List Nat} {t : State}
+    (pass : replay b w plan = some t)
+    (finishOk : ∀ u, request u (lineBytes (sumOf w)) → observedDynamic plan u = some t →
+      completion plan (lineBytes (sumOf w)) u t) :
+    TraceWith completion ReadMoves 7136 (Path 32768 (startup.map Prod.snd)) b w plan t := by
   simp [replay,Option.bind_eq_some_iff] at pass
   obtain ⟨s,bootOk,u,writeOk,check,exitOk⟩ := pass
   obtain ⟨pre,path⟩ := search_spec.mp bootOk
-  exact trace_with pre path (reaches_read path) (write_sound writeOk) check
-    (fun req => completeDynamic req exitOk)
+  refine trace_with pre path (reaches_read path) (write_sound writeOk) check ?_
+  exact fun req => finishOk u req exitOk
 
+theorem replay_sound {b : ByteArray} {w : Word} {plan : List Nat} {t : State}
+    (pass : replay b w plan = some t) :
+    TraceWith DynamicCompleted ReadMoves 7136 (Path 32768 (startup.map Prod.snd)) b w plan t := by
+  exact replay_with pass (fun _ req ok => completeDynamic req ok)
+
+/-- Follow the supplied acknowledgements without inspecting the expected line. -/
+def follow : List Nat → State → Option State
+  | [], s => some s
+  | n::ns,s => seekBoundary (fun _ => true) 2048 (reply s (BitVec.ofNat 64 n)) >>= follow ns
+
+/-- After every strict prefix, the next request covers exactly the unacknowledged
+suffix, including bytes the next reply might leave unacknowledged again. -/
+theorem suffix_request (pre : List Nat) {n : Nat} {ns : List Nat} {bs : List (BitVec 8)}
+    {s t : State} (ok : dynamicFinish (pre ++ n::ns) bs s = some t) :
+    ∃ u, follow pre s = some u ∧ request u (bs.drop pre.sum) ∧
+      dynamicFinish (n::ns) (bs.drop pre.sum) u = some t := by
+  induction pre generalizing bs s with
+  | nil =>
+    simp only [List.nil_append] at ok
+    refine ⟨s,rfl,?_,by simpa using ok⟩
+    rw [dynamicFinish] at ok
+    split at ok
+    · rename_i pass
+      obtain ⟨_,_,fd,_,_,_,len,_,_,_,bytes⟩ := pass
+      simpa using (show request s bs from ⟨fd,len,bytes_ok _ _ bytes⟩)
+    · contradiction
+  | cons m ms ih =>
+    rw [List.cons_append,dynamicFinish] at ok
+    split at ok
+    · obtain ⟨v,steps,rest⟩ := Option.bind_eq_some_iff.mp ok
+      obtain ⟨u,path,req,last⟩ := ih rest
+      rw [List.sum_cons,← List.drop_drop]
+      exact ⟨u,by rw [follow,steps]; exact path,req,last⟩
+    · contradiction
+
+def ExactRequests (plan : List Nat) (bs : List (BitVec 8)) (s t : State) : Prop :=
+  DynamicCompleted plan bs s t ∧
+  ∀ pre n ns, plan = pre ++ n::ns →
+    ∃ u, follow pre s = some u ∧ request u (bs.drop pre.sum) ∧
+      dynamicFinish (n::ns) (bs.drop pre.sum) u = some t
+
+theorem replay_requests {b : ByteArray} {w : Word} {plan : List Nat} {t : State}
+    (pass : replay b w plan = some t) :
+    TraceWith ExactRequests ReadMoves 7136 (Path 32768 (startup.map Prod.snd)) b w plan t := by
+  refine replay_with pass ?_
+  intro u req exitOk
+  refine ⟨completeDynamic req exitOk,?_⟩
+  intro prior n ns eq
+  subst plan
+  unfold observedDynamic at exitOk
+  split at exitOk
+  · rw [exact_snapshot req] at exitOk
+    exact suffix_request prior exitOk
+  · contradiction
 
 theorem preserves_read {b : ByteArray} {w : Word} {plan : List Nat} {t : State}
     (success : ReadSearch.replay b w plan = some t) : replay b w plan = some t := by

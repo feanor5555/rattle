@@ -71,7 +71,7 @@ abbrev arrived (img : Image) (s t : State) : Prop :=
 def accepted (img : Image) (s t : State) : Bool :=
   decide (arrived img s t)
 
-def enter (img : Image) (s : State) : Option State := do
+def enterAt (boundsOffset : Nat) (img : Image) (s : State) : Option State := do
   guard (prefixMatches s.code s.pc (prefixWords img))
   let p ← run 6 s
   let m ← run (afterPrefix img) p
@@ -79,24 +79,24 @@ def enter (img : Image) (s : State) : Option State := do
   let sig ← run 69 (reply m 0x220000000)
   guard (accepts sig .signal)
   let t ← run 8 (reply sig 0)
-  guard (checkBytes t (base + table img) (expected.flatMap bytes))
+  guard (checkBytes t (base + boundsOffset) (expected.flatMap bytes))
   guard (checkBytes t 0x220000000 contents)
   if accepted img s t then some t else none
 
-def Trace (img : Image) (s t : State) : Prop :=
+def TraceAt (boundsOffset : Nat) (img : Image) (s t : State) : Prop :=
     Startup.Result s (offset img) ∧
     ∃ m sig, run (6 + afterPrefix img) s = some m ∧
       accepts m (.mapping 44 0x220000000) = true ∧
       run 69 (reply m 0x220000000) = some sig ∧ accepts sig .signal = true ∧
       run 8 (reply sig 0) = some t ∧ arrived img s t ∧
-      hasBytes t (base + table img) (expected.flatMap bytes) ∧
+      hasBytes t (base + boundsOffset) (expected.flatMap bytes) ∧
       hasBytes t 0x220000000 contents
 
 /-- A successful check certifies one finite trace from the supplied state.
 It does not quantify over other host replies or prove the body of main. -/
-theorem sound {img : Image} {s t : State} (ok : enter img s = some t) :
-    Trace img s t := by
-  simp [enter,guard,Option.bind_eq_some_iff] at ok
+theorem soundAt {boundsOffset : Nat} {img : Image} {s t : State} (ok : enterAt boundsOffset img s = some t) :
+    TraceAt boundsOffset img s t := by
+  simp [enterAt,guard,Option.bind_eq_some_iff] at ok
   obtain ⟨pre,p,six,m,remaining,request,sig,copy,signal,last,finish,bounds,data,done,eq⟩ := ok
   subst last
   have words := matches_loaded _ _ _ pre
@@ -106,6 +106,14 @@ theorem sound {img : Image} {s t : State} (ok : enter img s = some t) :
     | compiler => exact Startup.compiler_entry s words
     | sum => exact Startup.file_sum_entry s words
   · exact of_decide_eq_true done
+
+/-- Existing probes use the original offsets. -/
+def enter (img : Image) (s : State) : Option State := enterAt (table img) img s
+
+def Trace (img : Image) (s t : State) : Prop := TraceAt (table img) img s t
+
+theorem sound {img : Image} {s t : State} (ok : enter img s = some t) :
+    Trace img s t := soundAt ok
 
 /-- Use the file sum mapping unchanged. Limit the compiler to main through the exit tail.
 The addresses are relative to the preferred base, not parsed from a header. -/
@@ -125,23 +133,31 @@ def mainBytes (img : Image) (b : ByteArray) : Bool :=
   (List.range 4).all fun i =>
     b[(destination img).toNat + i]? == some ((firstWord img).extractLsb' (8*i) 8).toNat.toUInt8
 
-def replay (img : Image) (b : ByteArray) : Option State :=
-  if mainBytes img b then enter img (input b img) else none
+def replayAt (boundsOffset : Nat) (img : Image) (b : ByteArray) : Option State :=
+  if mainBytes img b then enterAt boundsOffset img (input b img) else none
 
 /-- The file supplying the first word also supplies the starting state of the trace. -/
-theorem replay_sound {img : Image} {b : ByteArray} {t : State}
-    (ok : replay img b = some t) :
-    Trace img (input b img) t ∧
+theorem replayAt_sound {boundsOffset : Nat} {img : Image} {b : ByteArray} {t : State}
+    (ok : replayAt boundsOffset img b = some t) :
+    TraceAt boundsOffset img (input b img) t ∧
     ∀ i, i < 4 → b[(destination img).toNat + i]? =
       some ((firstWord img).extractLsb' (8*i) 8).toNat.toUInt8 := by
-  unfold replay at ok
+  unfold replayAt at ok
   split at ok
   · rename_i h
-    refine ⟨sound ok, ?_⟩
+    refine ⟨soundAt ok, ?_⟩
     intro i hi
     exact of_decide_eq_true (by
       simpa using List.all_eq_true.mp h i (List.mem_range.mpr hi))
   · contradiction
+
+def replay (img : Image) (b : ByteArray) : Option State := replayAt (table img) img b
+
+theorem replay_sound {img : Image} {b : ByteArray} {t : State}
+    (ok : replay img b = some t) :
+    Trace img (input b img) t ∧
+    ∀ i, i < 4 → b[(destination img).toNat + i]? =
+      some ((firstWord img).extractLsb' (8*i) 8).toNat.toUInt8 := replayAt_sound ok
 
 private theorem suffixRun {s t u : State} {m n : Nat}
     (first : run m s = some t) (allSteps : run (m+n) s = some u) :

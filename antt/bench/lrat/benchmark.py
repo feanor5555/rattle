@@ -1,6 +1,6 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Generate and check the ten-clause chain and counterexamples to XOR commutativity."""
+"""Generate and check the ten-clause chain, counterexamples to XOR commutativity, and word equations."""
 
 import argparse
 import json
@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-WIDTHS = (8, 16, 32, 64)
+WIDTHS = (8, 16, 32, 64, 128, 256)
+INPUTS = (2, 3, 4, 6, 8, 10)
 Clause = list[int]
 Step = tuple[Clause, list[int]]
 
@@ -108,10 +109,36 @@ def source(clauses: list[Clause], steps: list[Step], padding: int = 0) -> str:
     return "\n".join(lines) + "\n"
 
 
-def measure(antt: Path, text: str, timeout: float) -> tuple[float, int, int]:
+def equation(inputs: int) -> str:
+    """The XOR of distinct words equals their XOR in the other order, by the tactic."""
+    if inputs < 1:
+        raise ValueError("expected at least one input")
+    words = [f"x{i}" for i in range(inputs)]
+
+    def xor(names):
+        term = names[0]
+        for name in names[1:]:
+            term = f"(bit_xor {term} {name})"
+        return term
+
+    return "\n".join([
+        "from Prim.Native.Nat use bit_xor, ℕ",
+        "from native.BitEq use atom, by_bits",
+        "from std.Path use refl, ◌≡◌",
+        "",
+        f"equation : ({' '.join(words)} : ℕ) → {xor(words)} ≡ {xor(words[::-1])}",
+        f"equation {' '.join(words)} = by_bits (reify atom) refl",
+    ]) + "\n"
+
+
+def measure(antt: Path, text: str, timeout: float, native: bool = False) -> tuple[float, int, int]:
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        project = {"name": "bench", "mounts": {"std": str(HERE.parents[1] / "lib")}}
+        lib = HERE.parents[1] / "lib"
+        project = {"name": "bench", "mounts": {"std": str(lib)}}
+        if native:
+            project["mounts"]["native"] = str(lib / "native")
+            project["native-extensions"] = ["nat"]
         (root / "antt-project.json").write_text(json.dumps(project), encoding="utf-8")
         (root / "src").mkdir()
         module = root / "src" / "Lib.antt"
@@ -125,9 +152,11 @@ def measure(antt: Path, text: str, timeout: float) -> tuple[float, int, int]:
         report = subprocess.check_output([antt, "report", "--no-cache", module], timeout=timeout)
         data = json.loads(report)
         decl = data["declarations"][-1]
-        if (data["verdict"] != "accepted" or not data["trust"]["clean"]
-                or decl["name"] != "refutation" or not decl["kernel_checked"]):
-            raise ValueError("expected a clean kernel check of refutation")
+        # The word equations rest on the 'nat' extension, so their trust is never clean.
+        if (data["verdict"] != "accepted" or not (native or data["trust"]["clean"])
+                or decl["name"] != ("equation" if native else "refutation")
+                or not decl["kernel_checked"]):
+            raise ValueError("expected a kernel check of the last theorem")
         return seconds, decl["steps"]["kernel"], decl["counters"]["kernel_micros"]
 
 
@@ -148,6 +177,10 @@ def main():
         hints = sum(len(ids) for _, ids in steps)
         print(name, len(clauses) + abs(padding), len(steps), hints, f"{seconds:.6f}", cost,
               micros, sep=",", flush=True)
+    print("inputs,rows,check_seconds,kernel_steps,kernel_us", flush=True)
+    for inputs in INPUTS:
+        seconds, cost, micros = measure(args.antt.resolve(), equation(inputs), args.timeout, True)
+        print(inputs, 2 ** inputs, f"{seconds:.6f}", cost, micros, sep=",", flush=True)
 
 
 if __name__ == "__main__":

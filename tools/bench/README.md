@@ -73,6 +73,12 @@ Use `--require-inference` to also fail if any correct loop needs the written fac
 check bounds, termination and the witness on an early hit, **not** sortedness or the partition
 property of a binary search.
 
+Add `--fill` to try the checkout's `cargo-rattle prove --fill` on each correct loop in a
+temporary package. Only the two generated proof files are taken into a fresh package for
+the kit's `prove --offline --no-cache`. Keep those files fixed for the three broken loops:
+they must fail for the same reasons as with the written bounds. Search times are separate
+from recheck times. This does not turn an assisted success into an unaided one.
+
 ## Can a model supply a missing proof?
 
 `proposals.py` is an experiment, not a new `prove` option. Run it on **reviewed** packages and adapters only.

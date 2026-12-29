@@ -370,9 +370,11 @@ that night, `//compiler/backend/tests:steps_test` and `//compiler/cli/tests/recu
 A whole night is about 900 runner minutes (without the compiler job). The first night took 13 shards at once and 2 hours
 30 minutes on the clock; the plan has 20 jobs at once, so a pull request that was opened meanwhile waited for slots.
 
-- **The scheduled night (02:23 UTC) always runs.** It takes at most 8 of the 20 jobs (`max-parallel: 4` for the tests and 4 for
-  the proofs, shards of 90 minutes), and 4 more while the planted bugs of `stack/` run (`stack-controls`, `max-parallel: 4`, 14 parts
-  of about 9 minutes, so about 125 runner minutes more), so pull requests keep at least 8, and at least 12 outside that hour. Estimate, not measured: 900 runner minutes at 8 at a time
+- **The scheduled night (02:23 UTC) always runs.** It takes at most 8 of the 20 jobs for the tests and the proofs (`max-parallel: 4` for
+  each, shards of 90 minutes), 4 more while the planted bugs of `stack/` run (`stack-controls`, `max-parallel: 4`, 17 parts
+  of about 10 minutes at the end of December 2026, so about 170 runner minutes more), and for some minutes one for `unproved` and one for `kit` and then `prove-kit`
+  (about 15 minutes and 2). So pull requests keep at least 6, and at least 12 when only tests and proofs are left. (The four Lean
+  models are not counted: they are through before the compiler is built, and the rest waits for it.) Estimate, not measured: 900 runner minutes at 8 at a time
   is about two hours, plus the compiler (35 to 48 minutes) and the selection, so it should be through by about 06:00 UTC, well
   before the morning.
 - **A night started by hand looks first.** The job `changed` asks `lanes.py busy` whether a pull request that changes `rattle/`
@@ -437,22 +439,38 @@ checks at run time and once with `--unchecked` (`rattle/tests/unproved/both_mode
 with them, and has to end the same. What it can't build that way (foreign code, generated sources) is counted in the summary with the reason.
 By hand it takes a compiler and the folder that `rattle/bootstrap/release/make-std.sh` fills.
 
+The jobs `kit` and `prove-kit` of the night do for `main` what `prove-package.yml` does for the published package. `kit` proves the library with
+the compiler of this night, makes the proof kit of it (`stack/cargo-rattle/make-prove-kit.py`) and packs the compiler, `cargo-rattle`, `std/` and
+`prove/`. `prove-kit` has no checkout: it takes the package and the script `prove_package.py` as two artifacts, compares the sum of the package
+with the one that `kit` said, and runs the script in a container with no network and the package mounted read-only. The cases are those of
+`prove-package.yml`; the planted faults run only there. It shows a broken kit or an answer that turned, and not that the checker is sound. A
+release is packed by a script that is not in the repository yet, so this package has only the parts that `prove` reads.
+
 `nightly-bench.yml` runs once a night on `main` (04:47 UTC, staggered after `nightly.yml`, and by hand) through four jobs (`changed`, `compiler`, `bench`, `report`). `changed` checks whether `main` changed since the last green run and checks `tools/ci/compiler.py status`: a broken pin (exit 2) fails the lane red, while an unpinned release (exit 1) skips `compiler` and `bench` and leaves any open issue untouched. When pinned and changed, `compiler` reuses the cached compiler of `main` when `actions/cache/restore` finds it (or builds and stores it via `.github/actions/compiler` on a miss), and `bench` pre-builds the standard library code output group and `//bazel:checked_linux_logic`, paginates `bench-baseline` artifacts on `main` (failing on any API or download error rather than silently overwriting the baseline), and runs `tools/bench/nightly.py` against `tools/bench/suite.json` (six `-O3` builds, six runs, and eight Bazel proof targets in dependency order: `core`, `std`, O3 `matmul`, and the five dev-mode `first_programs` proof targets). When `perf stat -x , -e instructions:u -- true` reports a numeric count it runs with `--counter perf --limit 2.0 --proof-limit none` (enforcing the 2% instruction limit on builds and programs while showing hosted-runner proof times without gating on wall-clock jitter); on hosted runners without working PMU counting (including VMs where `perf stat` exits 0 with `<not supported>`) it logs the fallback in the step summary and runs with `--counter wall --limit none --proof-limit none`, showing build, program, and proof times while failing only on failed entries, missing entries, or new O3 fallbacks. Every run uploads `bench-results` (90 days); only a passing run on `main` uploads `bench-baseline` (90 days). A red night opens or updates `CI lane red: nightly-bench` through `tools/ci/lanes.py` and exits 1 so the commit is not counted as checked. `tools/ci/test_nightly_bench_workflow.py` and `tools/ci/controls.py` guard this shape.
 
 What the nightly run does not check (and where it is checked) is in the summary of each run, never silently left out.
 
 ## `cargo-rattle prove` from the download
 
-A workflow that runs by hand and once a week on `main`, not on a pull request (it tests what was published, not a change). It has `permissions: {}` at the top, `contents: read` in its job, no secret, and a step that plants a fault for each of the three packages, so that a check that can no longer fail is seen. `tools/ci/test_prove_package_workflow.py` keeps this shape, and `tools/ci/controls.py` plants a bug against each part of it.
+A workflow that runs by hand and once a week on `main`, not on a pull request (it tests what was published, not a change). It has `permissions: {}` at the top, `contents: read` in its job, no secret, and a step that plants a fault for each of the cases below, so that a check that can no longer fail is seen. `tools/ci/test_prove_package_workflow.py` keeps this shape, and `tools/ci/controls.py` plants a bug against each part of it.
 
 **`prove-package.yml` runs `cargo-rattle prove` from the published Linux package, with no checkout.** One job on `ubuntu-24.04` takes the newest published release that holds
 a Linux package, checks the download against the release's `SHA256SUMS` and against the digest that GitHub holds for the asset, unpacks it, and runs
-`cargo-rattle prove` from an empty folder with only the system's folders on the path and an empty home, on three packages that `cargo-rattle new --lib` makes:
-the template (must be proved, exit status 0), the template with a contract that its code does not keep (must be refused with status 101, with the goal named),
-and the template with an answer `double-returns known = ?` (must be refused with status 101, with the hole named). Three planted faults (the true package gets the
-false contract, the false one keeps the true contract, the hole is not written) must each make the check fail. Measured on the preview 2 package, 4 CPUs and 16 GB:
-download and unpacking 29 s (311 MB), the three runs 4.5, 5.5 and 4.8 s. A new release can reword a message that the check looks for; then the run is
-red, and that is what it is for.
+`cargo-rattle prove --message-format json` from an empty folder with only the system's folders on the path and an empty home, on packages that `cargo-rattle new --lib` makes:
+
+| Case | What `prove` is given | What it must answer |
+|---|---|---|
+| `proved` | the template | `proved`, exit status 0 |
+| `false` | the same folder, with a contract that its code does not keep, in a file with an older time | `refused`, 101, and the goal `returns` of `double` |
+| `again` | the same folder with the first text | `proved`, 0 |
+| `new` | a new folder, with the false contract from the start | the same as `false` |
+| `hole` | another new folder, with the answer `double-returns known = ?` | `refused`, 101, and the hole in `proofs/Lib.antt` |
+| `byte` | the first folder, and a copy of the kit with one byte changed in a file that the first proof was given | `failed`, 1, and the name of that file, before any step |
+| `missing` | the same, without that file | the same |
+
+The three answers in one folder are there because separate folders can't show an answer that is kept in the folder. A line of the output with another `version` than the script knows
+fails the check. Seven planted faults, one for each case, must each make that case fail, and no other. A new release can change what the check looks for; then the run is red, and that
+is what it is for. This shows a broken kit or an answer that turned, and not that the checker is sound.
 
 ## Shared steps
 
@@ -559,8 +577,10 @@ A job may run 6 hours. An organization on the Team plan may run 60 jobs at once,
 
 **Fuzz.** The date picks the programs: shard `i` of a night starts at seed `(days since 2026-01-01 * 15 + i) * 100000`, so no night and no shard repeats another's programs, and the same date and shard give the same programs (`python3 tools/ci/free_night.py seeds --date YYYY-MM-DD` lists the first seed of each; a hand start takes a `date` to repeat a night). A shard builds chunks of 8 seeds with `tools/fuzz/run.py`, every fourth with `-O3`, until 50 minutes are used, and writes how many it compared. A difference or a compiler crash makes the shard and the run red and is named in the summary with the range of its seeds. The program is not kept as an artifact and the log does not show it: a difference in a build with proofs may be a fault of the proof checker, and those are handled privately first (`SECURITY.md`); whoever maintains the night makes the program again at home from the seed. A program that rustc itself refuses is a fault of the generator: it is listed with its seed in the summary and is not red. The summary of the run says how many programs and builds were compared.
 
-**Packages.** One job fetches `search.json` and each package file and archive once, with a pause of a second between requests and the client name `rattle-crater/1` (`tools/packages/crater.py fetch`), and hands the archives on as plain files. Twenty jobs each take every twentieth package by name, put the newest release's compiler into a Docker volume (checked against the release's `SHA256SUMS`), and run `cargo-rattle check`, `build` and `prove` for each package in a container with no network, no capability, no new privileges, 2 CPUs, 6 GB and 15 minutes. The jobs that run these packages have `permissions: {}`, no token, no secret and no cache; nothing from an earlier run or another workflow is executed, only the archives of this run, which the container unpacks with Python and which are checked against the index's sum first. The last job joins the rows, compares with the last run that left its numbers (`packages-merged`, 90 days) and lists by name what passed then and does not now. A failure listed there may well be ours, and the text says so.
+**Packages.** One job fetches `search.json` and each package file and archive once, with a pause of a second between requests and the client name `rattle-crater/1` (`tools/packages/crater.py fetch`), and hands the archives on as plain files. Twenty jobs each take every twentieth package by name, put the newest release's compiler into a Docker volume (checked against the release's `SHA256SUMS`), and run `cargo-rattle check`, `build` and `prove` for each package in a container with no network, no capability, no new privileges, 2 CPUs, 6 GB and 15 minutes. The jobs that run these packages have `permissions: {}`, no token, no secret and no cache; nothing from an earlier run or another workflow is executed, only the archives of this run, which the container unpacks with Python and which are checked against the index's sum first. The last job joins the rows and compares with the last run that left its numbers (`packages-merged`, 90 days). It lists what passed then and does not now for the same package version. A failure listed there may well be ours, and the text says so. Where the package changed version, it lists both versions and their results separately.
 
-**Giving way.** Both start by counting the runs of other workflows that wait for a runner. At 4 or more they stop with a note in the summary and are green (`tools/ci/free_night.py queue`); the fuzz asks again after every 40 programs. Each has a concurrency group of its own. A pull request starts neither: when its own files change, only `selftest` runs (one job, 5 minutes). On a Sunday they overlap for a while and use about 40 of the 60 jobs; the nightly Rattle run (`nightly.yml`, 02:23 UTC) takes 8 more, and a pull request's own plan has up to 20.
+**Giving way.** Both start by counting the runs of other workflows that wait for a runner. At 4 or more they stop with a note in the summary and are green (`tools/ci/free_night.py queue`); the fuzz asks again after every 40 programs. Each has a concurrency group of its own. A pull request starts neither: when its own files change, only `selftest` runs (one job, 5 minutes). On a Sunday they overlap for a while and use about 40 of the 60 jobs; the nightly Rattle run (`nightly.yml`, 02:23 UTC) takes up to 14 more, and a pull request's own plan has up to 20.
+
+The package report needs exactly one row per selected name and version. A missing, duplicate or unexpected row makes the run red. The summary still shows the other packages, but the run cannot become the next baseline. For a local `crater.py run --resume`, use a fresh `--out` if the versions in the manifest have changed.
 
 `tools/ci/test_free_night.py` tests the script and reads the two workflows (shapes, guards, permissions); `tools/packages/test_*.py` test the runner and the weekly summary; their planted bugs are in `tools/ci/controls.py`.

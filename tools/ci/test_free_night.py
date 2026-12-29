@@ -450,7 +450,7 @@ class Levels(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t, "fuzz-result-0")
             d.mkdir()
-            result = F.empty_result(0, datetime.date(2026, 12, 24), 0)
+            result = F.empty_result(0, F.EPOCH, 0)
             result.update(seeds=8, status=0, counts={"default same": 2, "-O3 --whole-program same": 3, "-O3 --whole-program differs": 1,
                                                    "interp same": 1})
             (d / "result.json").write_text(json.dumps(result), encoding="utf-8")
@@ -466,7 +466,7 @@ class Summary(unittest.TestCase):
         for i, r in enumerate(rows):
             d = Path(folder, f"fuzz-result-{i}")
             d.mkdir()
-            base = F.empty_result(i, datetime.date(2026, 12, 24), 100 * i)
+            base = F.empty_result(i, F.EPOCH, F.seed_start(F.EPOCH, i))
             base["status"] = 0
             base.update(r)
             (d / "result.json").write_text(json.dumps(base), encoding="utf-8")
@@ -490,11 +490,32 @@ class Summary(unittest.TestCase):
         self.assertTrue(red)
         self.assertIn("Linux interpreter: 1 same, 1 differ", text)
         self.assertIn("--interp-every 1 --std-mir DIR", text)
-        self.assertIn("It was found in shard 1 (linux), seeds 100 to 107.", text)
+        self.assertIn(f"It was found in shard 1 (linux), seeds {F.STRIDE} to {F.STRIDE + 7}.", text)
         self.assertNotIn("shard 0 (linux), seeds", text)
         self.assertIn("generate.py", text)
         self.assertIn("SECURITY.md", text)
         self.assertNotIn("fuzz-found", text)
+
+    def test_an_ambiguous_batch_has_no_total_even_when_every_job_succeeded(self):
+        ok = {"seeds": 8, "counts": {"default same": 8, "interp same": 1}}
+        tomorrow = F.EPOCH + datetime.timedelta(days=1)
+        for batch in ([ok, ok, {"shard": 0, "first_seed": 0, **ok}],
+                      [ok, ok, {"shard": 2, "first_seed": F.STRIDE * 2, **ok}],
+                      [ok, {"date": tomorrow.isoformat(), "first_seed": F.seed_start(tomorrow, 1), **ok}],
+                      [ok, {"os": "windows", **ok}], [ok, {"first_seed": 1, **ok}],
+                      [ok, {**ok, "seeds": F.STRIDE + 1}]):
+            with self.subTest(batch=batch), tempfile.TemporaryDirectory() as t:
+                self.results(t, batch)
+                text, red = F.fuzz_sum(t, "v1", "success success", expected=2)
+                self.assertTrue(red)
+                self.assertNotIn("programs,", text)
+
+    def test_an_interpreter_result_cannot_replace_a_compiled_comparison(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.results(t, [{"seeds": 8, "counts": {"default refused": 8, "interp same": 1}}])
+            text, red = F.fuzz_sum(t, "v1", "success", expected=1)
+            self.assertTrue(red)
+            self.assertIn("No compiled comparison on shards: 0.", text)
 
     def test_a_failed_or_cancelled_job_is_red_even_when_nothing_differs(self):
         for results in ("success failure", "success cancelled"):

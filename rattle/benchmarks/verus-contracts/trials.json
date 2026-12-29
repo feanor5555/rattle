@@ -1,6 +1,7 @@
 [
   {
     "id": "t01_array_index",
+    "expected_right": "proved",
     "module": "slice",
     "item": "<[T; N] as Index<usize>>::index",
     "origin": "Verus slice.rs #37 (missing)",
@@ -11,6 +12,7 @@
   },
   {
     "id": "t02_array_index_mut",
+    "expected_right": "proved",
     "module": "slice",
     "item": "<[T; N] as IndexMut<usize>>::index_mut",
     "origin": "Verus slice.rs #38 (missing)",
@@ -21,6 +23,7 @@
   },
   {
     "id": "t03_slice_partial_eq_hetero",
+    "expected_right": "proved",
     "module": "slice",
     "item": "<[T] as PartialEq<[U]>>::eq (heterogeneous)",
     "origin": "Verus slice.rs #40 (verus_stronger)",
@@ -31,6 +34,7 @@
   },
   {
     "id": "t04_slice_fill_with",
+    "expected_right": "proved",
     "module": "slice",
     "item": "MutSlice::fill_with",
     "origin": "Audit slice.rs / core/README.md (missing)",
@@ -41,6 +45,7 @@
   },
   {
     "id": "t05_slice_as_mut_array",
+    "expected_right": "proved",
     "module": "slice",
     "item": "MutSlice::as_mut_array (with .new write-back)",
     "origin": "Audit slice.rs / core/README.md (stronger)",
@@ -51,6 +56,7 @@
   },
   {
     "id": "t06_slice_first_chunk_mut",
+    "expected_right": "proved",
     "module": "slice",
     "item": "MutSlice::first_chunk_mut (with .new write-back)",
     "origin": "Audit slice.rs / core/README.md (stronger)",
@@ -61,6 +67,7 @@
   },
   {
     "id": "t07_slice_is_sorted_by",
+    "expected_right": "proved",
     "module": "slice",
     "item": "RefSlice::is_sorted_by (total, removing #[partial])",
     "origin": "Audit slice.rs / core/src/slice/sortedness.rt (stronger)",
@@ -71,6 +78,7 @@
   },
   {
     "id": "t08_vec_index",
+    "expected_right": "refused",
     "module": "Vec",
     "item": "<Vec<T, A> as Index<usize>>::index",
     "origin": "Verus vec.rs #14 (verus_stronger)",
@@ -81,6 +89,7 @@
   },
   {
     "id": "t09_vec_index_mut",
+    "expected_right": "refused",
     "module": "Vec",
     "item": "<Vec<T, A> as IndexMut<usize>>::index_mut",
     "origin": "Verus vec.rs companion vec_index_mut (verus_stronger)",
@@ -91,6 +100,7 @@
   },
   {
     "id": "t10_vec_new_in",
+    "expected_right": "refused",
     "module": "Vec",
     "item": "Vec::<T, A>::new_in (no-panic, total_if { \u22a4 })",
     "origin": "Verus vec.rs #4 (verus_stronger)",
@@ -101,6 +111,7 @@
   },
   {
     "id": "t11_vec_as_ref",
+    "expected_right": "proved",
     "module": "Vec",
     "item": "<Vec<T, A> as AsSlice<T>>::as_ref",
     "origin": "Verus vec.rs #21 (verus_stronger)",
@@ -111,6 +122,7 @@
   },
   {
     "id": "t12_vec_ref_into_iter",
+    "expected_right": "proved",
     "module": "Vec",
     "item": "<&'a Vec<T, A> as IntoIterator>::into_iter",
     "origin": "Verus vec.rs #33 (verus_stronger)",
@@ -121,6 +133,7 @@
   },
   {
     "id": "t13_vec_mut_into_iter",
+    "expected_right": "proved",
     "module": "Vec",
     "item": "<&'a mut Vec<T, A> as IntoIterator>::into_iter",
     "origin": "Verus vec.rs companion to #33 (verus_stronger)",
@@ -131,6 +144,7 @@
   },
   {
     "id": "t14_vec_eq_cross_alloc",
+    "expected_right": "proved",
     "module": "Vec",
     "item": "<Vec<T, A1> as PartialEq<Vec<T, A2>>>::eq (cross-allocator)",
     "origin": "Verus vec.rs #30 (verus_stronger)",
@@ -141,6 +155,7 @@
   },
   {
     "id": "t15_vec_as_mut_slice_trait",
+    "expected_right": "proved",
     "module": "Vec",
     "item": "<Vec<T, A> as AsMutSlice<T>>::as_mut",
     "origin": "Audit vec.rs / core/README.md (missing)",
@@ -151,6 +166,7 @@
   },
   {
     "id": "t16_vec_into_flattened",
+    "expected_right": "proved",
     "module": "Vec",
     "item": "Vec::<[T; N]>::into_flattened",
     "origin": "Audit vec.rs / std/README.md (missing)",
@@ -161,6 +177,7 @@
   },
   {
     "id": "t17_option_as_mut_slice",
+    "expected_right": "proved",
     "module": "Option",
     "item": "Option::<T>::as_mut_slice (explicit None result.new \u2261 [])",
     "origin": "Audit option.rs (explicit-restatement / regression trial)",
@@ -171,6 +188,7 @@
   },
   {
     "id": "t18_option_ok_or",
+    "expected_right": "proved",
     "module": "Option",
     "item": "Option::<T>::ok_or (with E-Drop.dropped on Some)",
     "origin": "Audit option.rs (Rattle-side stronger)",
@@ -181,16 +199,18 @@
   },
   {
     "id": "t19_result_ok",
+    "expected_right": "refused",
     "module": "Result",
     "item": "Result::<T, E>::ok (with E-Drop.dropped on Err)",
     "origin": "Audit result.rs (Rattle-side stronger)",
     "rattle_location": "rattle/library/core/src/result.rt:63-73",
     "fidelity": "standalone_wrapper",
-    "fidelity_note": "Copies the library body directly into a standalone free-function wrapper, preserving the `Err(_) => None` wildcard intentionally.",
+    "fidelity_note": "Preserves the original `Err(_) => None` wildcard in the standalone wrapper. The library now binds `Err(_error)`.",
     "bug_description": "Leaks `error` via `mem::forget` instead of dropping it on `Err`"
   },
   {
     "id": "t20_result_unwrap_or",
+    "expected_right": "proved",
     "module": "Result",
     "item": "Result::<T, E>::unwrap_or (with T-Drop.dropped and E-Drop.dropped)",
     "origin": "Audit result.rs (Rattle-side stronger)",

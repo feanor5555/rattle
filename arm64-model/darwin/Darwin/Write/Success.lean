@@ -40,15 +40,23 @@ theorem intact {s t u : State} {lib : Nat → Prop} {space err : Nat} {addr : Wo
   exact saved s (s.sp-16) (s.regs 29) (s.regs 30)
 
 def returnWords : List (BitVec 32) := [0xa8c17bfd,0xd65f03c0]
-theorem restore {u : State} (h : loaded u.code u.pc returnWords) (aligned : u.sp.toNat % 16 = 0) :
+
+theorem restore_preserving {u : State} (h : loaded u.code u.pc returnWords) (aligned : u.sp.toNat % 16 = 0) :
     ∃ v, run 2 u = some v ∧ v.sp = u.sp + 16 ∧ v.regs 29 = readMem u u.sp ∧
-      v.regs 30 = readMem u (u.sp+8) ∧ v.pc = v.regs 30 ∧ v.regs 0 = u.regs 0 := by
+      v.regs 30 = readMem u (u.sp+8) ∧ v.pc = v.regs 30 ∧ v.regs 0 = u.regs 0 ∧
+      v.mem = u.mem ∧ v.code = u.code := by
   obtain ⟨a,b,_⟩ := h
   have da : decode 0xa8c17bfd#32 = some (.ldp 29 30 31 1 2) := by decide
   have db : decode 0xd65f03c0#32 = some (.ret 30) := by decide
   have ok : spFault u (.ldp 29 30 31 1 2) = false := by simp [spFault, baseOf, aligned]
   rw [advance 1 a da ok, advance (s := exec u (.ldp 29 30 31 1 2)) 0 b db rfl]
-  exact ⟨_,rfl,rfl,rfl,rfl,rfl,rfl⟩
+  exact ⟨_,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+
+theorem restore {u : State} (h : loaded u.code u.pc returnWords) (aligned : u.sp.toNat % 16 = 0) :
+    ∃ v, run 2 u = some v ∧ v.sp = u.sp + 16 ∧ v.regs 29 = readMem u u.sp ∧
+      v.regs 30 = readMem u (u.sp+8) ∧ v.pc = v.regs 30 ∧ v.regs 0 = u.regs 0 := by
+  obtain ⟨v,path,sp,fp,lr,pc,value,_⟩ := restore_preserving h aligned
+  exact ⟨v,path,sp,fp,lr,pc,value⟩
 
 inductive Shape where
   | wide

@@ -15,6 +15,7 @@ import errno
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -349,6 +350,27 @@ class WarningTests(Case):
 
 
 class WatchTests(Case):
+    def test_watch_rechecks_a_restored_error(self):
+        self.folder = self.two_crates()
+        main = write(self.folder / "src/main.rt", "fn main() { BAD }\n")
+        saved = write(self.tmp / "saved", main.read_text())
+
+        def saving(cmd, cwd):
+            step, name = cmd[1], cmd[cmd.index("--crate-name") + 1]
+            if (step, name) == ("interface", "app_a") and saved.exists():
+                write(main, "fn main() {}\n")
+            result = self.fake(cmd, cwd)
+            if (step, name) == ("bodies", "app") and saved.exists():
+                saved.replace(main)
+            return result
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving), \
+                mock.patch.object(cargo_rattle, "check_once", wraps=cargo_rattle.check_once) as checks:
+            w, shown, _ = self.watch([], warnings="allow")
+        self.assertEqual(checks.call_count, 2)
+        self.assertIn("check  1 error", shown)
+        self.assertFalse(w.result.ok)
+
     def test_the_first_screen_says_check_and_never_says_proved(self):
         w, shown, code = self.watch([])
         self.assertEqual(code, 0)
@@ -869,6 +891,16 @@ class ProofWordsTests(Case):
         w = self.after_its_own_proof([{"name": "one", "state": "proved", "why": ""}], self.SUMMARY)
         self.assertEqual((w.proof["functions"], w.proof["seconds"]), (5, 1.0))
         self.assertIn("proof  PROVED  5 functions", w._proof_line())
+
+    def test_each_line_on_a_proof_names_its_target_on_windows(self):
+        """There `build` makes an `.exe`, and no proof is about that."""
+        w = self.after_its_own_proof([{"name": "one", "state": "proved", "why": ""}], dict(self.SUMMARY, **{"proved": 5, "proved-up-to": 0}))
+        open_ = self.scanned(dict(self.SUMMARY, unproved=1))
+        for windows, proved, asks in ((True, "PROVED  5 functions for x86_64-linux, not for Windows", " for x86_64-linux"), (False, "PROVED  5 functions", "")):
+            with self.subTest(windows=windows), mock.patch.object(cargo_rattle, "IS_WINDOWS", windows):
+                self.assertRegex(w._proof_line(), re.escape(proved) + r"(  \d|$)")
+                self.assertRegex(open_._proof_line(), r"`cargo rattle prove` proves (it|them)%s$" % asks)
+                self.assertTrue(cargo_rattle.not_checked_note().endswith("`cargo rattle prove` proves them%s." % asks))
 
     def test_the_proof_of_one_program_of_two_is_not_called_the_proof_of_the_package(self):
         """`watch --prove --bin one`: `prove` found nothing open, and nothing vouches for `two`."""

@@ -14,6 +14,9 @@ contracts are translations; the benchmark's authors have not looked at them. Eve
 `#[total]`, and there is no `unproved` and no axiom. The proofs were written with Rattle's
 documentation at hand, so this says nothing about how hard the tasks are for a model on its own.
 
+For a separate experiment in which a model wrote the programs and proofs, see the
+[hosted Preview 4 results](../../benchmarks/algoveri/README.md).
+
 ## How the contracts follow the benchmark
 
 The contracts were written from the Dafny and Verus texts, with these differences:

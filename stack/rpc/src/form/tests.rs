@@ -1,4 +1,4 @@
-use super::{BadForm, Form, MAX_PARTS};
+use super::{find, BadForm, Form, MAX_PARTS};
 use crate::{mount, Error, HttpTransport, Transport};
 use http::request::Request;
 use http::response::Response;
@@ -345,4 +345,25 @@ fn over_tls_a_form_takes_no_plain_http_origin() {
     assert_eq!(status("http://shop.test", true), 403);
     assert_eq!(status("https://shop.test", true), 303);
     assert_eq!(status("http://shop.test", false), 303);
+}
+
+#[test]
+fn a_boundary_is_found_wherever_it_starts() {
+    // Needles that repeat their own bytes, at every place and after every kind of neighbour: there a search that moves
+    // on too far would pass one by. What it finds is what a search at each byte finds.
+    for needle in [&b"\r\n\r\n"[..], b"\r\n--abab", b"\r\n--aaaa", b"\r\n--x\r\n--y", b"x"] {
+        for before in 0..40 {
+            for filler in [&b"a"[..], b"b", b"\r\n", b"\r\n--ab", b"-"] {
+                let mut hay: Vec<u8> = filler.iter().copied().cycle().take(before).collect();
+                hay.extend_from_slice(needle);
+                hay.extend_from_slice(b"ab\r\n");
+                for from in [0, before / 2, before, before + 1] {
+                    let each = hay[from..].windows(needle.len()).position(|w| w == needle).map(|i| i + from);
+                    assert_eq!(find(&hay, needle, from), each, "{needle:?} in {hay:?} from {from}");
+                }
+            }
+        }
+    }
+    assert_eq!(find(b"ab", b"abc", 0), None);
+    assert_eq!(find(b"ab", b"a", 3), None);
 }

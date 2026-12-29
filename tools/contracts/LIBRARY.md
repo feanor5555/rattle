@@ -30,7 +30,7 @@ Written by `python3 -B tools/contracts/library.py --write`.
 | `alloc::vec::extending` | some |
 | `alloc::vec::fallible` | all |
 | `alloc::vec::gap` | all |
-| `alloc::vec::growing` | some |
+| `alloc::vec::growing` | all |
 | `alloc::vec::into_iter` | all |
 | `alloc::vec::literal` | all |
 | `alloc::vec::raw_parts` | all |

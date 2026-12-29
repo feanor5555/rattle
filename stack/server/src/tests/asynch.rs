@@ -5,7 +5,7 @@
 //! pipe (which `exchange` checks one byte at a time and all at once) and to a server of this mode, and the two
 //! answers must be the same bytes.
 
-use super::{answers, dechunk, exchanged, own_listener, read_answer, router, sized, status, streams};
+use super::{date, answers, dechunk, exchanged, own_listener, read_answer, router, sized, status, streams, undated};
 use crate::{AsyncConfig, Call, Handler, Report, Server, Stopper, MAX_BODY, MAX_REQUESTS, MAX_UPGRADED};
 use http::response::Response;
 use http::router::Router;
@@ -89,7 +89,7 @@ fn read_all(stream: &mut TcpStream) -> String {
             Err(e) => panic!("{e}"),
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    undated(&String::from_utf8_lossy(&out))
 }
 
 /// Sends `request`, closes the sending side, and reads what comes back until the server closes.
@@ -105,6 +105,17 @@ fn ask(address: SocketAddr, request: &[u8]) -> String {
 fn lossy(request: &[u8]) -> String {
     let text = String::from_utf8_lossy(request);
     text.chars().take(300).collect()
+}
+
+#[test]
+fn the_async_mode_dates_its_answers() {
+    let server = up(date::router(), config(LONG));
+    let mut stream = connect(server.address);
+    stream.write_all(b"GET /none HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
+    // (`read_all` would take the date out.)
+    let mut out = String::new();
+    stream.read_to_string(&mut out).unwrap();
+    assert!(matches!(date::dates(&out)[..], [value] if date::is_now(value)), "{out}");
 }
 
 /// Every request must get the answer, byte for byte, that the thread mode gives.
@@ -800,6 +811,32 @@ fn accepts_that_keep_failing_end_the_server_with_the_last_error_after_the_patien
     assert_eq!(ended.unwrap_err().to_string(), "no file descriptors left");
     // three may fail, the fourth ends it
     assert_eq!(stopper.0.fail_accepts.load(Ordering::SeqCst), 1_000 - 4);
+}
+
+#[test]
+fn a_loop_that_gives_up_leaves_the_others_serving_and_its_error_comes_when_none_accepts() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = Server::new(listener).unwrap();
+    let stopper = server.stopper();
+    // One accept fails and none may: the loop that meets it gives up, the other one does not.
+    stopper.0.fail_accepts.store(1, Ordering::SeqCst);
+    // The first loop has met it, and given up, before the second one starts.
+    stopper.0.slow_loops.store(true, Ordering::SeqCst);
+    let patience = crate::Patience { wait: Duration::ZERO, failures: 0 };
+    let served = std::thread::spawn(move || server.serve_async_with(router(Arc::new(AtomicUsize::new(0))), config(LONG), patience));
+    let until = Instant::now() + LONG;
+    while stopper.0.fail_accepts.load(Ordering::SeqCst) > 0 {
+        assert!(Instant::now() < until, "no loop tried to accept");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..8 {
+        let out = ask(address, b"GET /hi HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        assert_eq!(status(&out), "200", "{out}");
+    }
+    assert!(!served.is_finished(), "one loop that gave up ended serve_async");
+    stopper.stop(LONG);
+    assert_eq!(served.join().unwrap().unwrap_err().to_string(), "no file descriptors left");
 }
 
 #[test]

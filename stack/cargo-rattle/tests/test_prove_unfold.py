@@ -498,7 +498,7 @@ class RealUnfold(unittest.TestCase):
                 break
         self.assertTrue(paste)
         lib = pkg / "proofs/Lib.antt"
-        lib.write_text(lib.read_text(encoding="utf-8") + "\n" + "\n".join(paste) + "\n", encoding="utf-8")
+        lib.write_text(lib.read_text(encoding="utf-8") + "\n" + "\n".join(paste) + "\n", encoding="utf-8", newline="\n")
         with _cwd(pkg):
             status2, out2, err2 = run_cargo_rattle("prove", "--compiler", os.environ["RATTLE_COMPILER"])
         self.assertEqual(status2, 0, err2)

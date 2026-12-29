@@ -10,7 +10,10 @@
 // above them the control word, and P0 is all 80 bits of the register that has MM0, wherever the top is. The output
 // line is `EXCEPTION FLAGS R0 .. M9 RIP` after it, where EXCEPTION is `none` or the vector in decimal, with X V0 .. at the
 // end if the input has them. The first line of output names the processor.
-// `cpu cpuid` instead prints what CPUID reports, as `LEAF.SUBLEAF.EAX.EBX.ECX.EDX` with commas between.
+// `32:` or `16:` in front of CODE says that it is code of that size, which runs in segments of its own.
+// LAND, RSP, RIP and every address in a register are then offsets in these.
+// `cpu modes` prints the sizes of code that this system can run, and `cpu vectors` how many vector registers a case can
+// have. `cpu cpuid` instead prints what CPUID reports, as `LEAF.SUBLEAF.EAX.EBX.ECX.EDX` with commas between.
 //
 // If RSP (R4) is 0, the instructions get a stack of the program's own, and RSP is printed as how far it moved.
 // Otherwise they get that RSP, and should not fault: Windows puts what it tells a handler on the stack, and the program
@@ -25,8 +28,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <asm/ldt.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
 #endif
@@ -45,7 +50,17 @@ enum { AROUND = CODE - 0x10000, AROUND_SIZE = 0x20000 };
 // Where the instruction went: 0 if nowhere known, 1 to the next instruction, 2 to LAND. A page of its own, which
 // code at any address can name in 32 bits.
 enum { NOTES = 0x20020000 };
-struct notes { uint32_t landed, unused; char *leave; };
+struct notes { uint32_t landed, unused; char *leave; struct { uint32_t offset; uint16_t selector; } code; };
+
+// 32- and 16-bit code has segments that start at 32 KB before CODE, so that a jump by 16 bits reaches as much in both
+// directions, and at DATA. The first is as long as can be, and the second has 64 KB. Such code can't name `leave`, which
+// may be anywhere, so it goes by a page of 64-bit code: at SWITCH the way in, and at LANDED + 32 * n the way out
+// that notes n.
+enum { CODE_BASE = CODE - 0x8000, SWITCH = 0x20030000, LANDED = SWITCH };
+// What such code gets in RSP for a stack that nothing may use: nothing is there.
+enum { NO_STACK = 0x8000 };
+enum { CODE_64 = 0x33 };  // the selector of Linux for 64-bit code
+static uint64_t code_base;  // what is added to RIP to give the address of an instruction of the case: 0 or CODE_BASE
 
 struct state {
   uint64_t r[16];
@@ -166,9 +181,10 @@ static void catch_faults(void) { AddVectoredExceptionHandler(1, on_fault); }
 static void on_fault(int number, siginfo_t *info, void *context) {
   (void)info;
   greg_t *r = ((ucontext_t *)context)->uc_mcontext.gregs;
-  fault_at = r[REG_RIP];
+  fault_at = r[REG_RIP] + code_base;
   if (fault_at < CODE || fault_at >= code_end) _exit(128 + number);
   exception = r[REG_TRAPNO];
+  r[REG_CSGSFS] = (r[REG_CSGSFS] & ~(greg_t)0xFFFF) | CODE_64;
   r[REG_RIP] = (uintptr_t)leave;
 }
 static void catch_faults(void) {
@@ -243,6 +259,59 @@ static void put_pad(uint8_t *at, uint32_t landed) {
   memcpy(at + 14, &leave_at, 4);
 }
 
+// The same for code of any size. In 32- and 16-bit code it jumps to the 64-bit code for that: with an offset of 32 bits,
+// for which 16-bit code needs the prefix 66.
+static void put_end(uint8_t *at, uint32_t landed, int bits) {
+  if (bits == 64) { put_pad(at, landed); return; }
+  if (bits == 16) *at++ = 0x66;
+  const uint32_t way = LANDED + 32 * landed;
+  const uint16_t code_64 = CODE_64;
+  *at = 0xEA;  // ljmp $CODE_64, $way
+  memcpy(at + 1, &way, 4);
+  memcpy(at + 5, &code_64, 2);
+}
+
+#ifndef _WIN32
+// Makes the segments for 32-bit code (0 and 1) or 16-bit code (2 and 3) in the local table, and says whether the system
+// lets it. The names are from `struct user_desc`: contents 0 is data, and 2 is code.
+static int make_segments(int bits) {
+  const unsigned first = bits == 32 ? 0 : 2;
+  struct user_desc code = {.entry_number = first, .base_addr = CODE_BASE, .limit = 0xFFFFF, .limit_in_pages = 1,
+                           .seg_32bit = bits == 32, .contents = 2};
+  struct user_desc data = {.entry_number = first + 1, .base_addr = DATA, .limit = 0xFFFF, .seg_32bit = bits == 32};
+  return !syscall(SYS_modify_ldt, 0x11, &code, sizeof code) && !syscall(SYS_modify_ldt, 0x11, &data, sizeof data);
+}
+static uint16_t selector(int bits, int data) { return ((bits == 32 ? 0 : 2) + data) << 3 | 7; }
+
+// 64-bit code does not look at these, so they may stay different for a while.
+static void use_segments(const uint16_t *s) {
+  __asm__ volatile("movw %0, %%ds\nmovw %1, %%es\nmovw %2, %%ss" : : "rm"(s[0]), "rm"(s[1]), "rm"(s[2]));
+}
+
+// The page that such code goes by.
+static void put_ways(void) {
+  uint8_t *at = pages(SWITCH, PAGE, 1);
+  const uint32_t far = NOTES + offsetof(struct notes, code);
+  memcpy(at, "\xFF\x2C\x25", 3);  // ljmpl *code
+  memcpy(at + 3, &far, 4);
+  for (int n = 1; n <= 2; n++) put_pad(at + 32 * n, n);
+}
+#endif
+
+// The sizes of code that this system runs. Windows has no segments for 16-bit code, and is left out.
+static int can_run(int bits) {
+#ifdef _WIN32
+  return bits == 64;
+#else
+  static int known[2];  // 1 if it can, -1 if not
+  if (bits == 64) return 1;
+  if (bits != 32 && bits != 16) return 0;
+  int *k = &known[bits == 32];
+  if (!*k) *k = make_segments(bits) ? 1 : -1;
+  return *k > 0;
+#endif
+}
+
 // Whether code from `at` on for PAD bytes is in the memory for it.
 static int can_land(uint64_t at) {
   return (at >= AROUND && at <= AROUND + AROUND_SIZE - PAD) || (at >= FAR_PAGE && at <= FAR_PAGE + PAGE - PAD)
@@ -290,6 +359,10 @@ static void print_x87(void) {
 
 int main(int count, char **arguments) {
   if (count > 1 && !strcmp(arguments[1], "cpuid")) { print_cpuid(); return 0; }
+  if (count > 1 && !strcmp(arguments[1], "modes")) {
+    printf("64%s%s\n", can_run(32) ? " 32" : "", can_run(16) ? " 16" : "");
+    return 0;
+  }
   if (count > 1 && !strcmp(arguments[1], "vectors")) { printf("%d\n", most_vectors()); return 0; }
   // INT3 wherever no case has put code, so that a jump to a wrong place stops the program.
   memset(pages(AROUND, AROUND_SIZE, 1), 0xCC, AROUND_SIZE);
@@ -298,6 +371,9 @@ int main(int count, char **arguments) {
   uint8_t *page = (uint8_t *)CODE, *data = pages(DATA, 2 * PAGE, 0);
   struct notes *notes = (struct notes *)pages(NOTES, PAGE, 0);
   notes->leave = leave;
+#ifndef _WIN32
+  put_ways();
+#endif
   // The stack for a case with none. On Windows it has to be a part of the thread's.
   _Alignas(16) volatile uint8_t room[1 << 15];
   const uint64_t own = (uintptr_t)room + sizeof room - 256;
@@ -309,6 +385,10 @@ int main(int count, char **arguments) {
   static char line[1 << 13];
   while (fgets(line, sizeof line, stdin)) {
     char *code = strtok(line, " \r\n");
+    int bits = 64;
+    if (code && (!strncmp(code, "32:", 3) || !strncmp(code, "16:", 3))) { bits = atoi(code); code += 3; }
+    if (!can_run(bits)) { fprintf(stderr, "this system does not run %d-bit code\n", bits); return 1; }
+    code_base = bits == 64 ? 0 : CODE_BASE;
     size_t digits = 0;
     for (char *c = code; c && *c; c++) if (*c != '.') code[digits++] = *c;
     size_t length = digits / 2;
@@ -319,14 +399,16 @@ int main(int count, char **arguments) {
       page[i] = byte;
     }
     char *to = strtok(0, " \r\n");
-    const uint64_t next = CODE + length, land = to ? strtoull(to, 0, 16) : 0;
+    // An offset is only added up to 32 bits.
+    const uint64_t next = CODE + length, offset = to ? strtoull(to, 0, 16) : 0;
+    const uint64_t land = offset ? (bits == 64 ? offset : (uint32_t)(offset + code_base)) : 0;
     const int jumps = land && land != next;
     if (jumps && (!can_land(land) || (land + PAD > CODE && land < next + PAD))) {
       fprintf(stderr, "no case can land at %#llx\n", (unsigned long long)land);
       return 1;
     }
-    put_pad(page + length, 1);
-    if (jumps) put_pad((uint8_t *)(uintptr_t)land, 2);
+    put_end(page + length, 1, bits);
+    if (jumps) put_end((uint8_t *)(uintptr_t)land, 2, bits);
     uint64_t number[NUMBERS];
     for (int i = 0; i < NUMBERS; i++) {
       char *t = strtok(0, " \r\n");
@@ -357,9 +439,10 @@ int main(int count, char **arguments) {
     }
     memcpy(state.r, number + 1, sizeof state.r);
     const int own_stack = !state.r[4];
-    if (own_stack) state.r[4] = own;
+    const uint64_t stack = bits == 64 ? own : NO_STACK;
+    if (own_stack) state.r[4] = stack;
     state.flags = (number[0] & STATUS) | 0x202;
-    state.target = page;
+    state.target = bits == 64 ? page : (uint8_t *)SWITCH;
     memset(before, 0xA5, sizeof before);
     memcpy(data, before, sizeof before);
     memcpy(data + WINDOW, number + 17, 8 * WORDS);
@@ -367,8 +450,24 @@ int main(int count, char **arguments) {
     exception = -1;
     code_end = next;
     notes->landed = 0;
+#ifndef _WIN32
+    uint16_t before_it[3];
+    if (bits != 64) {
+      __asm__("movw %%ds, %0\nmovw %%es, %1\nmovw %%ss, %2" : "=rm"(before_it[0]), "=rm"(before_it[1]), "=rm"(before_it[2]));
+      const uint16_t data = selector(bits, 1), of_case[3] = {data, data, data};
+      notes->code.offset = CODE - CODE_BASE;
+      notes->code.selector = selector(bits, 0);
+      use_segments(of_case);
+    }
+#endif
     enter();
-    if (own_stack) state.r[4] -= own;
+#ifndef _WIN32
+    if (bits != 64) use_segments(before_it);
+#endif
+    // Such code only has ESP. The rest of RSP is what Linux leaves there after an interrupt, which is a part of an address
+    // of its own if the stack is a 16-bit one.
+    if (bits != 64) state.r[4] = (uint32_t)state.r[4];
+    if (own_stack) state.r[4] -= stack;
     memset(page, 0xCC, length + PAD);
     if (jumps) memset((void *)(uintptr_t)land, 0xCC, PAD);
     if ((exception < 0) != (notes->landed != 0)) { fprintf(stderr, "it is not known where it went\n"); return 1; }
@@ -380,7 +479,7 @@ int main(int count, char **arguments) {
     printf(" %llx", (unsigned long long)(state.flags & STATUS));
     for (int i = 0; i < 16; i++) printf(" %llx", (unsigned long long)state.r[i]);
     for (int i = 0; i < WORDS; i++) printf(" %llx", (unsigned long long)words[i]);
-    printf(" %llx", (unsigned long long)(exception >= 0 ? fault_at : notes->landed == 1 ? next : land));
+    printf(" %llx", (unsigned long long)(exception >= 0 ? fault_at : notes->landed == 1 ? next : land) - code_base);
     if (state.vectors) {
       printf(" %x", state.mxcsr);
       const int words = state.vectors == AVX ? 4 : 8;

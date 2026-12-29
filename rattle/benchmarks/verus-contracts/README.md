@@ -4,7 +4,9 @@ This folder answers [#448](https://github.com/rattle-foundation/rattle/issues/44
 
 Across the four Verus files (`option.rs`, `result.rs`, `slice.rs`, `vec.rs`), Rattle already covers **142 of 156 (91.0%)** entries, leaving **14** missing or Verus-stronger entries (3 of which are the same `A: Allocator + Copy` vs `A: Allocator + Clone` allocator-bound difference on `Vec`, and 3 of which are Verus unconditional `no_unwind` clauses on `Option::unwrap_or`, `Result::ok`, and `Result::err` where Rattle inherits generic `Drop` panic allowance). Because fewer than 20 Verus entries across these four files are missing or stronger, the 20 trials below do not pretend all 20 came from missing Verus entries: they test **8 of the 14 Verus gaps**, **2 direct Verus companions** (`Vec::index_mut` and `&mut Vec::into_iter`), **9 Rattle-side missing or stronger contracts** surfaced by the audit, and **1 explicit-restatement / regression trial** (`t17` `Option::as_mut_slice`).
 
-All 20 contracts were tested offline with `cargo-rattle prove` from Rattle `0.1.0-preview.3+5e4eded2ac55` against Rattle commit `4f367c522` and Verus commit `ee52eaca819f` (MIT License, see [LICENSE-VERUS](LICENSE-VERUS)), with zero axioms and zero `unproved` annotations. Each contract is paired with a planted-bug mutation (`wrong/`) to verify that the contract rejects a broken body.
+All 20 contracts were tested offline with `cargo-rattle prove` from Rattle `0.1.0-preview.3+5e4eded2ac55` against Rattle commit `4f367c522` and Verus commit `ee52eaca819f` (MIT License, see [LICENSE-VERUS](LICENSE-VERUS)), with zero axioms and zero `unproved` annotations. Each trial pairs a reference body (`right/`) with a planted bug (`wrong/`). The runner counts a bug as caught only when the reference proves and the mutation is refused at a contract clause (`returns` or `returns-*`).
+
+The audit describes that snapshot. The trials are standalone packages, so changes to the library do not automatically change their bodies.
 
 ## Summary of the four Verus files
 
@@ -52,12 +54,12 @@ Each trial is labeled in [`trials.json`](trials.json) and in the table below by 
 - **`standalone_wrapper` (16 of 20)**: copies the library function body directly into a standalone wrapper function or local trait mirror (renaming `self` / qualifying imports as required by Rust's orphan or inherent-impl rules in a downstream package, and in `t08`/`t09` calling `.deref()`/`.deref_mut()` explicitly where `Vec::index`/`index_mut` use deref coercion).
 - **`modelled_standalone` (4 of 20: `t03`, `t05`, `t06`, `t14`)**: cannot copy the upstream body directly without editing or rebuilding `core`/`alloc` because the real library body calls private or uncontracted helpers (`LoosePartialEq::eq_in_bulk` in `t03`, crate-private `pub(crate) to_mut_array` in `t05` and `t06`, and uncontracted heterogeneous `LoosePartialEq<Vec<U, B>>` in `t14`). Each exact difference is documented in `trials.json` and below.
 
-Summary of `cargo-rattle prove` results:
+The Linux kits for preview 3 (`5e4eded2ac55`) and preview 4 (`9e57822798fe`) gave the same verdicts and refused goal names for all 40 packages. The times in the table are from the original preview 3 run.
 
 - **16 of 20 proved** (`0` axioms, `0` `unproved`), and **16 of 16 planted bugs were refused** at a contract clause (`0` runner/compiler errors).
   - **11 of 16** proved with the default tactic (`auto`) alone.
   - **5 of 16** required explicit list lemmas or loop invariants in `proofs/` (`t03`, `t04`, `t05`, `t07`, `t16`).
-- **4 of 20 refused** honestly, each isolating a concrete upstream library contract or compiler-elaboration limitation (all 4 root causes experimentally confirmed).
+- **4 of 20 reference bodies were refused**. Their mutations are excluded from the 16 above. In `t08`, `t09` and `t10`, the mutation adds a `returns` goal. In `t19`, both bodies fail only at `returns-clause-drops_err`, so this trial does not show that the contract catches `mem::forget`.
 
 | # | Module | Contract | Origin | Fidelity | Right verdict | Time | Proof effort / refusal reason | Planted-bug (`wrong/`) verdict |
 |---:|---|---|---|---|---|---:|---|---|
@@ -97,8 +99,8 @@ Every refusal was isolated and checked with a targeted diagnostic run:
 
 3. **`t19_result_ok` (`Result::<T, E>::ok` with `E-Drop.dropped`)**:
    - **Refused goal**: `returns-clause-drops_err`.
-   - **Root cause**: Rattle's `Result::ok` (`rattle/library/core/src/result.rt:71`) writes `Err(_) => None` with a wildcard pattern, unlike its twin `Result::err` (`rattle/library/core/src/result.rt:83`) which binds `Ok(_value) => None`. With the wildcard, MIR drop elaboration emits a drop-flag branch (`if-res-field-0`) that drops a fresh existential `left-res.field-0` without an equation tying it to `in-Err.field-0`, so `E-Drop.dropped error` cannot be deduced.
-   - **Confirmation**: Changing only `Err(_) => None` to `Err(_error) => None` makes `t19` prove automatically (`rc=0`), explaining why `Result::err` already binds `_value` while `Result::ok` omitted `E-Drop.dropped`.
+   - **Root cause**: The [reference body](trials/t19_result_ok/right/src/lib.rt) uses `Err(_) => None`. With that wildcard, the drop branch lacks an equation tying the dropped value to the error payload. The [mutation](trials/t19_result_ok/wrong/src/lib.rt) explicitly forgets that payload.
+   - **Library change**: [#743](https://github.com/rattle-foundation/rattle/pull/743) added the `drops_err` clause to `Result::ok` and bound the payload with `Err(_error)`. The standalone trial retains the original wildcard.
 
 ## Can a script translate the rest, or does a person (or an agent) have to?
 
@@ -115,17 +117,21 @@ Four concrete findings from this study explain why a rule-based script breaks do
    - One-line delegations (`t01`, `t02`, `t06`, `t11`-`t15`, `t17`, `t18`, `t20`) proved automatically once given the right ghost trait signature and `core::slice` imports.
    - Loop-bearing methods (`t03`, `t04`, `t07`, `t16`) and list-normalization steps (`t05`) required human/agent-written `proofs/Invariants.antt` and `proofs/Lib.antt` lemmas (`RestDecides`, `Makes`, `Runs`, `All`, `take-length`/`drop-length`). No script can synthesize those invariants for arbitrary library bodies.
 4. **Refusals often point to upstream library edits, not bad contracts (4/20)**:
-   - On `t08`, `t09`, `t10`, and `t19`, proving the trial contract requires small changes in `rattle/library/` itself (`total_if { ⊤ }` on `Vec::deref`/`deref_mut`, exposing zero-capacity termination and no-panic or direct dangling `Header` in `Vec::new_in`, and binding `Err(_error)` in `Result::ok` for Rattle's `E-Drop.dropped` postcondition, which is distinct from Verus's generic-`Drop` `no_unwind`). Diagnosing those requires reading the prover's open goals and the library implementation together.
+   - The `Vec` trials depend on termination of `deref` and `deref_mut` (`t08`, `t09`) and the contract for zero capacity in `with_capacity_in` (`t10`). The `t19` trial illustrates why binding the error payload matters for `E-Drop.dropped`, a separate question from Verus's generic-`Drop` `no_unwind`.
 
 **Recommended workflow for the remaining 442 `assume_specification` declarations across the 30 remaining files** (34 Rust files total in Verus `source/vstd/std_specs/`, including `vecdeque.rs`, `hash.rs`, `btree.rs`, `num.rs`, `atomic.rs`, `alloc.rs`, etc.): use a lightweight script only to inventory Verus `assume_specification` names against Rattle's symbol index, then let an agent (or human) triage each genuine gap, translate the contract idiomatically into AnTT, prove it (with planted-bug refusal) against `cargo-rattle prove`, and open small per-module library PRs with Verus's MIT credit updated in `NOTICE` and `rattle/NOTICE` for any newly covered files.
 
 ## Reproducing the run
 
-With an unpacked preview 3 Linux release (`rattle-x86_64-linux`):
+Use an unpacked preview 3 or preview 4 Linux release (`rattle-x86_64-linux`).
 
 ```console
 $ python3 rattle/benchmarks/verus-contracts/run.py --compiler ~/rattle-x86_64-linux
 ```
+
+The runner compares each `right/` verdict with `expected_right` in [trials.json](trials.json). It exits with status 1 for a new refusal or a new proof, even if the totals stay the same. Check the changed trial before updating its expectation. Every `wrong/` must be refused. If the reference proves, the mutation must fail at a contract clause, even if other goals also fail.
+
+Missing tools, timeouts and invalid proof output fail the run as errors. With `--out results.json`, each row includes the expected verdict and both results. The summary counts changed reference verdicts in `unexpected_right` and errors separately.
 
 To verify the suite layout, audit table counts, runner hardening, and absence of `axioms` or `unproved`:
 

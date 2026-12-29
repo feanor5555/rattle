@@ -142,6 +142,24 @@ def store (s : State) (size : Fin 4) (addr w : Word) : State :=
       let i := (BitVec.ofNat 64 a - addr).toNat
       if a < 2 ^ 64 ∧ i < 1 <<< size.val then some (w.extractLsb' (8 * i) 8) else s.mem a }
 
+/-- Within a nonwrapping store, the lowest address receives the lowest byte. -/
+theorem store_byte (s : State) (size : Fin 4) (addr w : Word) (i : Nat)
+    (fits : addr.toNat + (1 <<< size.val) ≤ 2^64) (inside : i < 1 <<< size.val) :
+    (store s size addr w).mem (addr.toNat + i) = some (w.extractLsb' (8 * i) 8) := by
+  have delta : (BitVec.ofNat 64 (addr.toNat + i) - addr).toNat = i := by
+    rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
+    omega
+  simp only [store, delta]
+  rw [if_pos ⟨by omega, inside⟩]
+
+/-- Outside the same interval, even the distinction between an absent byte and zero is preserved. -/
+theorem store_outside (s : State) (size : Fin 4) (addr w : Word) (a : Nat)
+    (fits : addr.toNat + (1 <<< size.val) ≤ 2^64)
+    (outside : a < addr.toNat ∨ addr.toNat + (1 <<< size.val) ≤ a) :
+    (store s size addr w).mem a = s.mem a := by
+  simp only [store, BitVec.toNat_sub, BitVec.toNat_ofNat]
+  split <;> first | rfl | omega
+
 /-- The address of a load or store of the forms added with the integer and floating-point cut: the base
 register and an offset. (The Linux rule that drops the top byte of a user address is not modelled: see the README.) -/
 def dataAddress (s : State) (rn : Fin 32) (offset : Word) : Word :=

@@ -13,6 +13,7 @@ For a small fix, read "How a change lands", "The rules" and "Checks to run befor
 | To propose a big design | [An RFC](rfcs/README.md), as in Rust |
 | To ask a question or say what you're working on | [Discord](https://discord.gg/AAUDYuWYb2), or comment on the issue |
 | To learn AnTT first | [Your first proof](antt/docs/first-proof.md), then [the primer](antt/docs/primer.md) |
+| To report any other bug | [Report a bug](docs/bugs.md), which also shows how to make a faulty program small |
 | To report a soundness or security bug | [SECURITY.md](SECURITY.md): privately, not in an issue |
 
 ## How a change lands

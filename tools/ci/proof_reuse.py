@@ -327,10 +327,18 @@ def compare(files, texts, paths, links=None):
 
     changed = {p for p in paths if p.startswith("antt/") and not plan.ANTT_DOCS.match(p)}
     owners = {plan.crate_of(p, crates) for p in changed}
+    # project_yaml.rs compares the CLI's embedded files with the repository templates.
+    if "antt-cli" in crates and any(p.startswith("docs/templates/project-yaml/") for p in paths):
+        owners.add("antt-cli")
     if any(p.endswith("/Cargo.toml") for p in changed):
         owners.add(None)
     affected = set(crates) if common or None in owners else plan.affected_crates(owners, crates)
-    stack_dirty = plan.stack_scope.scope(paths, stack)
+    # Attribute the example grammar to its readers (heads.py and specs.py)
+    # before walking reverse dependencies. Leave the CI planner untouched.
+    stack_inputs = paths
+    if "http" in stack and any(p.startswith("rattle/examples/http/grammar/") for p in paths):
+        stack_inputs = paths | {"stack/http/heads.py"}
+    stack_dirty = plan.stack_scope.scope(stack_inputs, stack)
     check_all = common or changed or any(plan.ANTT_MOUNTS.match(p) or plan.ANTT_POSTGRES.match(p)
                                          or plan.ANTT_SPEC_CHECKS.match(p) for p in paths)
     groups = {}

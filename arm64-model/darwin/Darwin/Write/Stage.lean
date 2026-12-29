@@ -63,24 +63,47 @@ def Op.bytes : Op → List (BitVec 8)
   | .write => stageBytes
   | .read => stageBytes.set 25 2
 
-def prefixWords (op : Op) : List (BitVec 32) :=
-  frameWords ++ words ++ callWords op.slot ++ checkWords .compact ++ callWords errorSlot ++
+/-- The IO import and the errno accessor move together. These choices are
+    specific to the compact, byte-table stubs in the two linked layouts. -/
+inductive Placement where
+  | original
+  | moved
+
+def Placement.io : Placement → Op → Reloc
+  | .original, op => op.slot
+  | .moved, .read => ⟨0xd2900210,0xf2a06e30,0x8010,0x371,0x3718010,by decide,by decide,by decide⟩
+  | .moved, .write => ⟨0xd2900310,0xf2a06e30,0x8018,0x371,0x3718018,by decide,by decide,by decide⟩
+
+abbrev Placement.errno : Placement → Reloc
+  | .original => errorSlot
+  | .moved => ⟨0xd2900110,0xf2a06e30,0x8008,0x371,0x3718008,by decide,by decide,by decide⟩
+
+abbrev Placement.bytes : Placement → Op → List (BitVec 8)
+  | .original, op => op.bytes
+  | .moved, op => (op.bytes.set 26 0x90).set 54 0x90
+
+variable {place : Placement}
+
+def prefixWords (op : Op) (place : Placement := .original) : List (BitVec 32) :=
+  frameWords ++ words ++ callWords (place.io op) ++ checkWords .compact ++ callWords place.errno ++
   [0xb9400000] ++ guardWords ++ addressWords
 
 def suffixWords : List (BitVec 32) := lookupWords ++ [negateWord] ++ returnWords
 
-theorem image_match (op : Op) :
-    op.bytes = (prefixWords op).flatMap little ++ reference ++ suffixWords.flatMap little := by cases op <;> decide
+theorem image_match (op : Op) (place : Placement := .original) :
+    (place.bytes op) = (prefixWords op place).flatMap little ++ reference ++ suffixWords.flatMap little := by
+  cases place <;> cases op <;> decide
 
-def mapped (op : Op) (s : State) : Prop :=
-  ∀ i : Nat, i < 220 → s.mem (s.pc.toNat + i) = op.bytes[i]?
+def mapped (op : Op) (s : State) (place : Placement := .original) : Prop :=
+  ∀ i : Nat, i < 220 → s.mem (s.pc.toNat + i) = (place.bytes op)[i]?
 
 variable {op : Op}
 
-theorem mapped_byte {s : State} (image : mapped op s) {e : Nat} (inRange : e < 108) :
+theorem mapped_byte {s : State} (image : mapped op s place) {e : Nat} (inRange : e < 108) :
     s.mem (s.pc.toNat + 92 + e) = reference[e]? := by
-  rw [Nat.add_assoc,image _ (by omega),image_match]
-  have len : ((prefixWords op).flatMap little).length = 92 := by cases op <;> decide
+  rw [Nat.add_assoc,image _ (by omega),image_match op place]
+  have len : ((prefixWords op place).flatMap little).length = 92 := by
+    cases place <;> cases op <;> decide
   rw [List.append_assoc,List.getElem?_append_right (by omega),len,Nat.add_sub_cancel_left,
     List.getElem?_append_left (show e < reference.length from inRange)]
 
@@ -88,7 +111,7 @@ def linuxResult (e : Nat) : Word :=
   if 107 < e then BitVec.ofNat 64 e
   else BitVec.ofNat 64 (reference[e]?.getD 0).toNat
 
-theorem table_binding {s w : State} (image : mapped op s)
+theorem table_binding {s w : State} (image : mapped op s place)
     (bound : s.pc.toNat + 220 ≤ 2^64) (pc : w.pc = s.pc + 72)
     (unchanged : ∀ i, s.pc.toNat + 92 ≤ i → i < s.pc.toNat + 200 → w.mem i = s.mem i)
     (e : Nat) : translated w e = linuxResult e := by
@@ -108,7 +131,8 @@ def pack : List (BitVec 8) → List (BitVec 32)
   | a::b::c::d::xs => (d ++ c ++ b ++ a) :: pack xs
   | _ => []
 
-theorem word_match (op : Op) : pack op.bytes = prefixWords op ++ pack reference ++ suffixWords := by cases op <;> decide
+theorem word_match (op : Op) (place : Placement := .original) : pack (place.bytes op) = prefixWords op place ++ pack reference ++ suffixWords := by
+  cases place <;> cases op <;> decide
 
 theorem split_loaded {code : Nat → Option (BitVec 32)} {pc : Word}
     {xs ys : List (BitVec 32)} (h : loaded code pc (xs ++ ys)) :
@@ -123,15 +147,15 @@ theorem split_loaded {code : Nat → Option (BitVec 32)} {pc : Word}
     rw [List.length_cons,Nat.mul_succ,Nat.add_comm,BitVec.ofNat_add,← BitVec.add_assoc]
     exact b
 
-structure Sections (op : Op) (s : State) : Prop where
-  enter : loaded s.code s.pc (frameWords ++ words ++ callWords op.slot)
+structure Sections (op : Op) (s : State) (place : Placement := .original) : Prop where
+  enter : loaded s.code s.pc (frameWords ++ words ++ callWords (place.io op))
   test : loaded s.code (s.pc+44) (checkWords .compact)
-  accessor : loaded s.code (s.pc+52) (callWords errorSlot)
+  accessor : loaded s.code (s.pc+52) (callWords place.errno)
   exitPair : loaded s.code (s.pc+212) returnWords
   tail : ∀ w : State, w.pc = s.pc+72 → w.code = s.code → Tail w
 
-theorem sections {s : State} (fetch : loaded s.code s.pc (pack op.bytes)) : Sections op s := by
-  rw [word_match,prefixWords,suffixWords] at fetch
+theorem sections_at {s : State} (fetch : loaded s.code s.pc (pack (place.bytes op))) : Sections op s place := by
+  rw [word_match op place,prefixWords,suffixWords] at fetch
   obtain ⟨before,finish⟩ := split_loaded fetch
   obtain ⟨initial,_⟩ := split_loaded before
   obtain ⟨head,adr⟩ := split_loaded initial
@@ -153,6 +177,28 @@ theorem sections {s : State} (fetch : loaded s.code s.pc (pack op.bytes)) : Sect
   · exact neg.1
   · exact restorePair
 
+theorem sections {s : State} (fetch : loaded s.code s.pc (pack op.bytes)) : Sections op s :=
+  sections_at (place := .original) (op := op) fetch
+
+/-- An external caller supplies the file offset, operation and placement.
+    No search for bytes or inference of a symbol binding. -/
+def stubBytes (image : ByteArray) (start : Nat) :=
+  (image.extract start (start+220)).data.toList.map UInt8.toBitVec
+
+def matchesStub (image : ByteArray) (start : Nat) (op : Op) (place : Placement) : Bool :=
+  decide (start + 220 ≤ image.size ∧ stubBytes image start = place.bytes op)
+
+/-- Connect a checked file slice to the instruction sections and the data
+    mapping. The caller still supplies the loader and fetch assumptions. -/
+theorem matched_sections {image : ByteArray} {start : Nat} {s : State}
+    (ok : matchesStub image start op place = true)
+    (fetch : loaded s.code s.pc (pack (stubBytes image start)))
+    (data : ∀ i : Nat, i < 220 → s.mem (s.pc.toNat + i) = (stubBytes image start)[i]?) :
+    start + 220 ≤ image.size ∧ Sections op s place ∧ mapped op s place := by
+  obtain ⟨bound,eq⟩ := of_decide_eq_true ok
+  rw [eq] at fetch data
+  exact ⟨bound,sections_at fetch,data⟩
+
 theorem preserved_below {s t u : State} {space err e i : Nat} {lib : Nat → Prop}
     {addr : Word} (sp : t.sp = s.sp - 16) (mem : t.mem = (framed s).mem)
     (reply : CallContract lib Rows.write space err t u addr (.err e))
@@ -164,27 +210,28 @@ theorem preserved_below {s t u : State} {space err e i : Nat} {lib : Nat → Pro
       mem,frame_other (by omega) i (Or.inl (by omega))]
 
 def inTable (s : State) (i : Nat) : Prop := s.pc.toNat+92 ≤ i ∧ i < s.pc.toNat+200
-def inSlot (s : State) (i : Nat) : Prop :=
-  (slotAddr errorSlot s).toNat ≤ i ∧ i < (slotAddr errorSlot s).toNat+8
+def inSlot (s : State) (i : Nat) (place : Placement := .original) : Prop :=
+  (slotAddr place.errno s).toNat ≤ i ∧ i < (slotAddr place.errno s).toNat+8
 
-structure LoadedIO (op : Op) (s : State) (space : Nat) (lib : Nat → Prop) : Prop where
-  instructions : loaded s.code s.pc (pack op.bytes)
-  data : mapped op s
+structure LoadedIO (op : Op) (s : State) (space : Nat) (lib : Nat → Prop)
+    (place : Placement := .original) : Prop where
+  instructions : loaded s.code s.pc (pack (place.bytes op))
+  data : mapped op s place
   bounded : s.pc.toNat + 220 + 16 + space ≤ s.sp.toNat
-  slotSpace : (slotAddr errorSlot s).toNat + 8 + 16 + space ≤ s.sp.toNat
-  callSpace : (slotAddr op.slot s).toNat + 8 + 16 ≤ s.sp.toNat
+  slotSpace : (slotAddr place.errno s).toNat + 8 + 16 + space ≤ s.sp.toNat
+  callSpace : (slotAddr (place.io op) s).toNat + 8 + 16 ≤ s.sp.toNat
   saved : ∀ i, (s.sp-16).toNat ≤ i → i < s.sp.toNat → ¬lib i
-  shared : ∀ i, inTable s i ∨ inSlot s i → ¬lib i
+  shared : ∀ i, inTable s i ∨ inSlot s i place → ¬lib i
 
-abbrev LoadedStage := LoadedIO .write
+abbrev LoadedStage (s : State) (space : Nat) (lib : Nat → Prop) := LoadedIO .write s space lib
 
 def restored (s y : State) (result : Word) : Prop :=
   y.pc = s.regs 30 ∧ y.sp = s.sp ∧ y.regs 29 = s.regs 29 ∧ y.regs 30 = s.regs 30 ∧
   y.regs 0 = result
 
 theorem stage_transfer {s : State} {space : Nat} {lib : Nat → Prop}
-    (image : LoadedIO op s space lib) (ready : Requires s (space+16)) :
-    ∃ t, run 11 s = some t ∧ Requires t space ∧ t.pc = readMem s (slotAddr op.slot s) ∧
+    (image : LoadedIO op s space lib place) (ready : Requires s (space+16)) :
+    ∃ t, run 11 s = some t ∧ Requires t space ∧ t.pc = readMem s (slotAddr (place.io op) s) ∧
       t.regs 0 = s.regs 0 ∧ t.regs 1 = s.regs 1 ∧
       (t.regs 2).toNat = min (s.regs 2).toNat 0x7ffff000 ∧
       (∀ u err addr n filled, CallContract lib Rows.write space err t u addr (.ok n filled) →
@@ -192,12 +239,12 @@ theorem stage_transfer {s : State} {space : Nat} {lib : Nat → Prop}
         ∃ y, run 4 u = some y ∧ restored s y (BitVec.ofNat 64 n)) ∧
       (∀ u err addr e, CallContract lib Rows.write space err t u addr (.err e) →
         addr.toNat + 4 ≤ 2^64 →
-        ∃ v, run 7 u = some v ∧ v.pc = readMem s (slotAddr errorSlot s) ∧
+        ∃ v, run 7 u = some v ∧ v.pc = readMem s (slotAddr place.errno s) ∧
           v.regs 30 = s.pc + 72 ∧ v.sp = t.sp ∧
           ∀ w, ErrorReturn v w addr → (∀ i, inTable s i → w.mem i = v.mem i) →
             ∃ y, run ((if 107 < e then 4 else 8)+2) w = some y ∧
               restored s y (-linuxResult e)) := by
-  have code := sections image.instructions
+  have code := sections_at image.instructions
   obtain ⟨t,runT,r,target,lr,x,y,len,sp,mem,tc,base⟩ :=
     write_entry code.enter ready image.callSpace rfl
   refine ⟨t,runT,r,target,x,y,len,?_,?_⟩
@@ -218,7 +265,7 @@ theorem stage_transfer {s : State} {space : Nat} {lib : Nat → Prop}
   have pc := reply.pc.trans lr
   have uc := reply.code.trans tc
   have h : loaded u.code u.pc (checkWords .compact) := by rw [uc,pc]; exact code.test
-  have c : loaded u.code (u.pc+8) (callWords errorSlot) := by
+  have c : loaded u.code (u.pc+8) (callWords place.errno) := by
     rw [uc,pc,BitVec.add_assoc]; exact code.accessor
   have bound := image.bounded
   have room := image.slotSpace
@@ -227,7 +274,7 @@ theorem stage_transfer {s : State} {space : Nat} {lib : Nat → Prop}
   rw [pc,BitVec.add_assoc] at vl
   refine ⟨v,rv,?_,vl,vs,?_⟩
   · rw [vp,base]
-    change readMem u (slotAddr errorSlot s) = _
+    change readMem u (slotAddr place.errno s) = _
     apply read_same
     intro k hk
     rw [BitVec.toNat_add,Nat.mod_eq_of_lt (by omega)]
@@ -244,8 +291,8 @@ theorem stage_transfer {s : State} {space : Nat} {lib : Nat → Prop}
   exact preserved_below sp mem reply (by omega) (image.shared i (Or.inl ⟨lo,hi⟩))
 
 theorem stage_write {s : State} {space : Nat} {lib : Nat → Prop}
-    (image : LoadedStage s space lib) (ready : Requires s (space+16)) :
-    ∃ t, run 11 s = some t ∧ Requires t space ∧ t.pc = readMem s (slotAddr stageWriteSlot s) ∧
+    (image : LoadedIO .write s space lib place) (ready : Requires s (space+16)) :
+    ∃ t, run 11 s = some t ∧ Requires t space ∧ t.pc = readMem s (slotAddr (place.io .write) s) ∧
       t.regs 0 = s.regs 0 ∧ t.regs 1 = s.regs 1 ∧
       (t.regs 2).toNat = min (s.regs 2).toNat 0x7ffff000 ∧
       (∀ u err addr n filled, CallContract lib Rows.write space err t u addr (.ok n filled) →
@@ -253,7 +300,7 @@ theorem stage_write {s : State} {space : Nat} {lib : Nat → Prop}
         ∃ y, run 4 u = some y ∧ restored s y (BitVec.ofNat 64 n)) ∧
       (∀ u err addr e, CallContract lib Rows.write space err t u addr (.err e) →
         addr.toNat + 4 ≤ 2^64 →
-        ∃ v, run 7 u = some v ∧ v.pc = readMem s (slotAddr errorSlot s) ∧
+        ∃ v, run 7 u = some v ∧ v.pc = readMem s (slotAddr place.errno s) ∧
           v.regs 30 = s.pc + 72 ∧ v.sp = t.sp ∧
           ∀ w, ErrorReturn v w addr → (∀ i, inTable s i → w.mem i = v.mem i) →
             ∃ y, run ((if 107 < e then 4 else 8)+2) w = some y ∧
@@ -296,8 +343,8 @@ theorem success_memory {u y : State}
   exact m
 
 theorem stage_read {s : State} {space : Nat} {lib : Nat → Prop}
-    (image : LoadedIO .read s space (exceptOutput s lib)) (ready : Requires s (space+16)) :
-    ∃ t, run 11 s = some t ∧ Requires t space ∧ t.pc = readMem s (slotAddr readSlot s) ∧
+    (image : LoadedIO .read s space (exceptOutput s lib) place) (ready : Requires s (space+16)) :
+    ∃ t, run 11 s = some t ∧ Requires t space ∧ t.pc = readMem s (slotAddr (place.io .read) s) ∧
       t.regs 0 = s.regs 0 ∧ t.regs 1 = s.regs 1 ∧
       (t.regs 2).toNat = min (s.regs 2).toNat 0x7ffff000 ∧
       (∀ u err addr n filled, CallContract lib Rows.read space err t u addr (.ok n filled) →
@@ -307,7 +354,7 @@ theorem stage_read {s : State} {space : Nat} {lib : Nat → Prop}
           ∀ i, (hi : i < bs.length) → y.mem ((s.regs 1).toNat+i) = some bs[i]) ∧
       (∀ u err addr e, CallContract lib Rows.read space err t u addr (.err e) →
         addr.toNat + 4 ≤ 2^64 →
-        ∃ v, run 7 u = some v ∧ v.pc = readMem s (slotAddr errorSlot s) ∧
+        ∃ v, run 7 u = some v ∧ v.pc = readMem s (slotAddr place.errno s) ∧
           v.regs 30 = s.pc + 72 ∧ v.sp = t.sp ∧
           ∀ w, ErrorReturn v w addr → (∀ i, inTable s i → w.mem i = v.mem i) →
             ∃ y, run ((if 107 < e then 4 else 8)+2) w = some y ∧
@@ -326,7 +373,7 @@ theorem stage_read {s : State} {space : Nat} {lib : Nat → Prop}
         ⟨⟨bound, Nat.le_trans limit (by decide), trivial⟩,trivial,fit,value⟩⟩
     obtain ⟨maxReq,maxCap,y,ran,back⟩ := success u err addr n [] projected
     refine ⟨maxReq,maxCap,y,bs,ran,back,eq,size,?_⟩
-    have code := sections image.instructions
+    have code := sections_at image.instructions
     obtain ⟨t',r',_,_,lr,_,_,_,_,_,tc,_⟩ := write_entry code.enter ready image.callSpace rfl
     have same := Option.some.inj (r.symm.trans r')
     subst t'
@@ -349,7 +396,7 @@ theorem stage_read {s : State} {space : Nat} {lib : Nat → Prop}
 The full capped destination stays mapped. Only the reported prefix has known values. -/
 theorem read_caller {s t u : State} {lib : Nat → Prop} {space err n : Nat}
     {addr : Word} {bs : List (BitVec 8)}
-    (image : LoadedIO .read s space (exceptOutput s lib)) (ready : Requires s (space+16))
+    (image : LoadedIO .read s space (exceptOutput s lib) place) (ready : Requires s (space+16))
     (enter : run 11 s = some t) (pre : ReadRequires lib space t addr)
     (post : ReadReturn lib space err t u addr (.ok n [bs])) :
     ∃ y, run 4 u = some y ∧ restored s y (BitVec.ofNat 64 n) ∧
@@ -376,10 +423,15 @@ theorem read_caller {s t u : State} {lib : Nat → Prop} {space err n : Nat}
 
 /-- Byte 25 selects the low offset of the import slot. A loader binding a
 wrong symbol at the right address remains outside this image check. -/
-theorem wrong_read_slot {s : State} (wrong : mapped .write s) : ¬ mapped .read s := by
+theorem wrong_read_slot {s : State} (wrong : mapped .write s place) : ¬ mapped .read s place := by
   intro expected
   have eq := (wrong 25 (by decide)).symm.trans (expected 25 (by decide))
-  exact (by decide : Op.write.bytes[25]? ≠ Op.read.bytes[25]?) eq
+  exact (by cases place <;> decide : (place.bytes .write)[25]? ≠ (place.bytes .read)[25]?) eq
+
+theorem wrong_placement {s : State} (wrong : mapped op s .original) : ¬ mapped op s .moved := by
+  intro expected
+  have eq := (wrong 26 (by decide)).symm.trans (expected 26 (by decide))
+  exact (by cases op <;> decide : (Placement.original.bytes op)[26]? ≠ (Placement.moved.bytes op)[26]?) eq
 
 
 /-- Every positive Darwin table index has a positive translated errno.

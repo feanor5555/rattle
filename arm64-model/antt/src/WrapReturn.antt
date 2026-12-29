@@ -1,0 +1,52 @@
+-- Copyright 2026 Rattle Foundation contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- programs/main42/wrapping.rt on arm64-macos. One concrete call to main, with a
+-- zeroed stack and a return address we supply. No claim about startup or exit.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌
+from a64.WrapMain use wrapMainBase, wrapMainWords
+from a64.WrapAdd use wrapAddBase, wrapAddWords
+from a64.WrapFolded use wrapFoldedBase, wrapFoldedWords
+from a64.Decode use decode
+from a64.Proof use runN, codeOf
+from a64.State use State, mkFlags
+from native.Bool use eqb, ltb
+from std.Bool use cond, false
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl
+
+abbrev start : ℕ → (ℕ → Option ℕ) → State
+start base code = record {
+  regs = λ i. cond (eqb i 30) 0x30000 0;
+  sp = 0x20010;
+  pc = base;
+  code = code;
+  mem = λ i. some 0;
+  flags = mkFlags false false false false;
+  vregs = λ i. 0;
+}
+
+abbrev baseline : State
+baseline = start wrapMainBase (λ a. cond (ltb a wrapAddBase)
+  (codeOf wrapMainWords wrapMainBase a) (codeOf wrapAddWords wrapAddBase a))
+
+abbrev folded : State
+folded = start wrapFoldedBase (codeOf wrapFoldedWords wrapFoldedBase)
+
+abbrev result : Option State → Option (ℕ × ℕ × ℕ)
+result none = none
+result (some t) = some (t.regs 0, t.pc, t.sp)
+
+-- Check X0 as wrapping_add returns. The next instruction in main masks it
+-- again, so even a callee returning 300 would give the right final answer.
+pub afterAdd : result (runN 23 baseline) ≡ some ((200 + 100) % 256, 0x10000c028, 0x1ff60)
+unfolding decode
+afterAdd = refl
+
+pub afterMain : result (runN 27 baseline) ≡ some ((200 + 100) % 256, 0x30000, 0x20010)
+unfolding decode
+afterMain = refl
+
+pub afterFolding : result (runN 10 folded) ≡ result (runN 27 baseline)
+unfolding decode
+afterFolding = refl

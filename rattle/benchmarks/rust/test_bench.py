@@ -34,6 +34,30 @@ class Driver(unittest.TestCase):
         self.compare(b"1\n", b"1\n")
         self.assertEqual(self.driver.res["outputs"], {"build/csv_sales": "1\n"})
 
+    @unittest.skipUnless(hasattr(os, "wait4"), "bench.py measures with wait4")
+    def test_each_run_must_keep_the_untimed_answer(self):
+        d = self.driver
+        d.a.pin, d.a.perf, d.a.sha_rounds = False, False, 1
+        d.a.warmup, d.a.runs = 1, 2
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp, "sales")
+            count = Path(tmp, "sales.count")
+            for turn, change, why in [(2, "exit 7", "warm-up 1: .* exited with 7"),
+                                      (2, "exit 0", "warm-up 1: .* output differs"),
+                                      (4, r"printf '1\r\n'", "round 2: .* output differs"),
+                                      (3, r"printf '1\nextra'", "round 1: .* output differs")]:
+                with self.subTest(turn=turn, change=change), patch.object(d, "build_cmd", return_value=(None, None, program)):
+                    count.write_text("0")
+                    program.write_text(f'''#!/bin/sh
+n=$(($(cat "$0.count") + 1))
+echo "$n" > "$0.count"
+if [ "$n" = {turn} ]; then {change}; else echo 1; fi
+''')
+                    program.chmod(0o700)
+                    with self.assertRaisesRegex(SystemExit, why):
+                        d.run_stage("run", ["rattle-O3"], "big")
+                    self.assertNotIn("rattle-O3/csv_sales", d.res["run"])
+
 
 # `perf stat -x, -o FILE -e LIST COMMAND`: writes the counters to FILE, as perf does, and runs COMMAND
 PERF = """#!/bin/sh

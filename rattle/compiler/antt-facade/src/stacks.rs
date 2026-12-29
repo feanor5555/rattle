@@ -40,18 +40,23 @@ pub(crate) fn on_large_stack<T: Send + 'static>(
 ) -> T {
     let mut held = hold_one();
     if held.is_none() {
-        *held = start();
+        *held = start().ok();
     }
     if held.is_none() {
         // Another caller's thread will be free soon. The guard goes first, so that nothing waits for this one.
         drop(held);
-        held = hold_a_parser();
+        held = hold_a_parser(&PARSERS, || {
+            start().unwrap_or_else(|why| say_and_abort(&why))
+        });
     }
-    let Some(parser) = &*held else {
-        drop(held);
-        return antt_terms::try_with_large_stack(work).unwrap_or_else(|why| say_and_abort(&why));
-    };
+    run_in_slot(held, work)
+}
 
+fn run_in_slot<T: Send + 'static>(
+    held: MutexGuard<'_, Option<Parser>>,
+    work: impl FnOnce(StackBudget) -> T + Send + 'static,
+) -> T {
+    let parser = held.as_ref().expect("the caller holds a running parser");
     let reply = Arc::new((Mutex::new(None), Condvar::new()));
     let theirs = reply.clone();
     let job = move |stack| {
@@ -106,30 +111,80 @@ fn hold_one() -> MutexGuard<'static, Option<Parser>> {
     free.unwrap_or_else(|| lock(&PARSERS[TURN.fetch_add(1, Ordering::Relaxed) % MOST_PARSERS]))
 }
 
-/// Waits for the first slot that has a thread. If none has one, it gives the last, which is empty.
-fn hold_a_parser() -> MutexGuard<'static, Option<Parser>> {
-    let mut held = lock(&PARSERS[0]);
-    for parser in &PARSERS[1..] {
-        if held.is_some() {
-            break;
+/// Only after a failed start. Keep earlier empty slots locked through the retry: otherwise another
+/// caller can start the only thread we have room for in a slot we already passed. Always take the
+/// locks in order, and release all but the chosen one before sending a job.
+fn hold_a_parser(
+    slots: &[Mutex<Option<Parser>>],
+    replacement: impl FnOnce() -> Parser,
+) -> MutexGuard<'_, Option<Parser>> {
+    let (first, rest) = slots.split_first().expect("the pool is not empty");
+    let mut held = lock(first);
+    if held.is_none() {
+        if !rest.is_empty() {
+            return hold_a_parser(rest, replacement);
         }
-        drop(held);
-        held = lock(parser);
+        // `end_parsers` may have joined the last parser while we waited.
+        *held = Some(replacement());
     }
     held
 }
 
 /// The system may refuse the thread.
-fn start() -> Option<Parser> {
+fn start() -> std::io::Result<Parser> {
     let (jobs, queue) = channel::<Job>();
     let run = move || {
         let stack = StackBudget::at_thread_entry(STACK_BYTES);
         queue.into_iter().for_each(|job| job(stack));
     };
-    let thread = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(run).ok()?;
-    Some(Parser { jobs, thread })
+    let thread = std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(run)?;
+    Ok(Parser { jobs, thread })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[test]
+fn a_replacement_parser_stays_in_its_slot() {
+    // Start where the failed caller has waited and found an empty slot. Check the
+    // lock from inside the job, so the check can't race the end of the job.
+    let slot = Arc::new(Mutex::new(None));
+    let probe = slot.clone();
+    let held = hold_a_parser(std::slice::from_ref(&slot), || start().unwrap());
+    let first = run_in_slot(held, move |_| {
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        std::thread::current().id()
+    });
+    let second = run_in_slot(lock(&slot), |_| std::thread::current().id());
+    assert_eq!(second, first);
+    let Parser { jobs, thread } = lock(&slot).take().unwrap();
+    drop(jobs);
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_caller_cannot_take_the_last_stack_in_a_slot_the_retry_has_passed() {
+    let slots = [const { Mutex::new(None) }; MOST_PARSERS];
+    let held = hold_a_parser(&slots, || {
+        // At the instant of the retry, a racing caller must find no place to install a worker.
+        assert!(slots.iter().all(|s| s.try_lock().is_err()));
+        start().unwrap()
+    });
+    let first = run_in_slot(held, |_| std::thread::current().id());
+    let next = hold_a_parser(&slots, || panic!("a parser already runs"));
+    assert!(
+        slots[..MOST_PARSERS - 1]
+            .iter()
+            .all(|s| s.try_lock().is_ok())
+    );
+    assert_eq!(run_in_slot(next, |_| std::thread::current().id()), first);
+    let Parser { jobs, thread } = lock(slots.last().unwrap()).take().unwrap();
+    drop(jobs);
+    thread.join().unwrap();
 }

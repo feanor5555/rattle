@@ -1,35 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
+import A64.Boundary
 import Darwin.FileSum
 open A64 Darwin.Stream
 namespace Darwin.StartupSearch
 
-/-! Stop at the first missing instruction. The expected event must match
-there. A missing word elsewhere or exhausted fuel rejects the trace. -/
-
-def seekBoundary (ok : State → Bool) : Nat → State → Option State
-  | 0, _ => none
-  | n+1, s =>
-    if (s.code s.pc.toNat).isNone then
-      if ok s then some s else none
-    else step s >>= seekBoundary ok n
-
-theorem seek_sound (ok : State → Bool) (n : Nat) (s t : State)
-    (h : seekBoundary ok n s = some t) :
-    ∃ k < n, run k s = some t ∧ t.code t.pc.toNat = none ∧ ok t = true := by
-  induction n generalizing s with
-  | zero => simp [seekBoundary] at h
-  | succ n ih =>
-    rw [seekBoundary] at h
-    split at h
-    · rename_i missing
-      split at h
-      · rename_i good
-        cases Option.some.inj h
-        exact ⟨0,by omega,rfl,by simpa using missing,good⟩
-      · contradiction
-    · obtain ⟨u,st,tail⟩ := Option.bind_eq_some_iff.mp h
-      obtain ⟨k,lt,path,boundary,good⟩ := ih u tail
-      exact ⟨k+1,by omega,by simp [run,st,path],boundary,good⟩
+export A64.Boundary (seekBoundary seek_sound seek_exact seek_complete)
 
 def driveUntil (fuel : Nat) : List Event → State → Option State
   | [], s => seekBoundary atReadRequest fuel s
@@ -55,29 +30,6 @@ theorem drive_sound (fuel : Nat) (es : List Event) (s t : State)
     obtain ⟨u,first,rest⟩ := Option.bind_eq_some_iff.mp h
     obtain ⟨_,lt,path,_,good⟩ := seek_sound (fun t => accepts t e) fuel s u first
     exact .next lt path good (ih _ rest)
-
-theorem seek_complete {ok : State → Bool} {s t : State} {k n : Nat}
-    (lt : k < n) (steps : run k s = some t) (missing : t.code t.pc.toNat = none)
-    (good : ok t = true) : seekBoundary ok n s = some t := by
-  induction k generalizing s n with
-  | zero =>
-    simp [run] at steps
-    subst s
-    cases n with
-    | zero => omega
-    | succ n => simp [seekBoundary,missing,good]
-  | succ k ih =>
-    cases n with
-    | zero => omega
-    | succ n =>
-      rw [run] at steps
-      obtain ⟨a,st,rest⟩ := Option.bind_eq_some_iff.mp steps
-      have hit : (s.code s.pc.toNat).isNone = false := by
-        cases h : s.code s.pc.toNat with
-        | none => simp [step,h] at st
-        | some w => rfl
-      rw [seekBoundary,hit]
-      simpa [st] using ih (n := n) (by omega) rest
 
 theorem drive_complete {fuel : Nat} {es : List Event} {s t : State}
     (p : Path fuel es s t) : driveUntil fuel es s = some t := by

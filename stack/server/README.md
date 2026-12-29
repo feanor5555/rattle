@@ -31,6 +31,8 @@ A handler gets a `Call`: the parsed `request`, the route's decoded `params`, the
 | Handler returns `Response::streaming(..)` | Pieces written as they come: chunked for HTTP/1.1, until the connection closes for HTTP/1.0, nothing for `HEAD`, 204 and 304. If a piece fails, no end is written and the connection closes. An HTTP/1.0 client has only that close to go by: over TLS it is an error alert (`Transport::cut`), on a plain socket nothing tells it from the end |
 | Handler returns `Response::streaming_sized(.., length, ..)` | Pieces written as they are, with `Content-Length`. Pieces that end short of `length`, or would pass it, cut the body and close the connection, so the client sees a short body, never a wrong one that looks whole |
 
+Every final answer, over either version, has a `Date` (RFC 9110 section 6.6.1), worked out once a second. A handler that sets its own keeps it, and interim answers such as `100 Continue` have none.
+
 An HTTP/1 connection is closed, with `Connection: close` in the last answer, after `Connection: close` (in any case, in any field, among other items), after any HTTP/1.0 request, after a streamed answer whose body ends with the connection (`Response::until_close`, which rpc's downloads and event streams use), after a refused request, after a 404 or 405 for a request that has a body, after a panic, and at the request limit below. A head that comes in small pieces is searched once, not again from its start for each piece.
 
 ## Limits
@@ -43,7 +45,7 @@ Names such as `MAX_BODY` are source constants, not environment variables. To cha
 
 | What counts | Limit per server | What happens |
 |---|---|---|
-| `serve` (`MAX_CONNECTIONS`) | 256 connections | One thread per connection. A full server or a failure to start a thread gives 503 on plain HTTP, a close without an answer on other transports. A free thread waits up to 1 s (`THREAD_IDLE`) for another connection |
+| `serve` (`MAX_CONNECTIONS`) | 256 connections | One thread per connection. A full server or a failure to start a thread gives 503 on plain HTTP, a close without an answer on other transports. The thread that accepts a connection serves it. Two threads (`ACCEPTORS`) wait in `accept`; a thread that is done and not needed there waits up to 1 s (`THREAD_IDLE`) and ends |
 | `serve_async` | `max_connections` defaults to 10,000 (`MAX_ASYNC_CONNECTIONS`) | One more gets 503. The system's open file limit may come first |
 | Async threads | `loops` defaults to 2, `workers` to 8 | Handlers and producers of streamed pieces share the workers. When all are busy, jobs queue |
 | [Handshakes](#transports) (`MAX_HANDSHAKES`) | 64 **of** the 256 connections | One more is closed without an answer |
@@ -125,7 +127,7 @@ There is no `Upgrade: h2c` (RFC 9113 removed it), no server push (the connection
 
 ## Many connections on a few threads
 
-`serve` starts a thread for each connection. That is simple and gives each handler a thread of its own, but a thread costs memory and time to switch, so a server that holds thousands of mostly idle keep-alive connections is better served by waiting for all of them in one place. `Server::serve_async` does that with the [`runtime`](../runtime/README.md) crate: a few event-loop threads, each running an executor that waits for the sockets of its share of the connections with one wait (`epoll` on Linux, `WSAPoll` on Windows, `poll(2)` elsewhere), so an idle connection is a small task and a socket, not a thread.
+`serve` keeps a thread busy for each connection. That is simple and gives each handler a thread of its own, but a thread costs memory and time to switch, so a server that holds thousands of mostly idle keep-alive connections is better served by waiting for all of them in one place. `Server::serve_async` does that with the [`runtime`](../runtime/README.md) crate: a few event-loop threads, each running an executor that waits for the sockets of its share of the connections with one wait (`epoll` on Linux, `WSAPoll` on Windows, `poll(2)` elsewhere), so an idle connection is a small task and a socket, not a thread.
 
 ```rust
 use server::{AsyncConfig, Server};
@@ -145,7 +147,7 @@ server.serve_async(router, AsyncConfig { loops: 2, workers: 8, ..AsyncConfig::de
 | HTTP/1 | The same bytes in both modes (the tests ask the thread mode and this one for each request and compare), with the same rules for `100 Continue`, keep-alive and `Connection: close` |
 | A `101` | The head is written and the socket is given to `then` on a thread of its own, since it runs blocking code for as long as it likes. Such threads are counted in `async_threads` and bounded by `MAX_UPGRADED`, like the connections |
 | A stop | As for `serve`, except that a connection that waits for a request is closed at once, not within `IDLE_TICK`: its task is woken, so nothing looks at a flag every 50 ms |
-| `accept` fails | The [retry limit](#connections) applies to each loop. There is no thread to start for an ordinary connection |
+| `accept` fails | The [retry limit](#connections) applies to each loop. A loop that reaches it takes no more connections, and the others go on. `serve_async` returns the first such error only when no loop accepts any more, even if a `stop` is what ended the last ones, and it does not wait for the connections that are still open. There is no thread to start for an ordinary connection |
 | HTTP/2 | Not served (`serve` speaks it, see "HTTP/2" above): the 24-byte preface of HTTP/2 with prior knowledge is not an HTTP/1.1 request, so it gets `400` and the connection is closed, and no handler runs. Use `serve` for HTTP/2 |
 | A transport that is not `Plain` | Not served: it sets a connection up with blocking calls. Use `serve` until there is a TLS that can wait without a thread |
 
@@ -230,6 +232,71 @@ app.example.com {
 	reverse_proxy 127.0.0.1:8080
 }
 ```
+
+## Running and updating behind a proxy
+
+Use two private addresses on the same machine, for example `127.0.0.1:8080` and
+`127.0.0.1:8081`. Only the proxy listens on public ports. A local process can reach
+loopback too: keep the stop control on a private pipe, not on a public route.
+Run each service under its own unprivileged account. Budget for both copies during
+the change, including [open connections](#connections) and database pools.
+
+For nginx, keep the active `proxy_pass http://127.0.0.1:8080;` in `current.conf`
+beside `nginx.conf`. An example inside `http`:
+
+```nginx
+log_format service '$pid $request_id $request_method $status $request_time '
+                   '$upstream_addr $upstream_status $upstream_response_time';
+server {
+    listen 443 ssl;
+    server_name app.example.com;
+    ssl_certificate     /etc/ssl/app/fullchain.pem;
+    ssl_certificate_key /etc/ssl/app/key.pem;
+    access_log /var/log/nginx/service.log service;
+    location / {
+        proxy_set_header Host $host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_next_upstream off;
+        include current.conf;
+    }
+}
+```
+
+Provision the certificate for the public name. Keep its key readable only by the
+proxy, out of the application and repository. On renewal, check the configuration,
+reload the proxy and verify the name, chain and expiry from a client. Alert before
+expiry. Keep the previous working pair until that check passes. Caddy can do the
+renewal itself. Don't log tokens, request bodies or query strings. Correlate the
+proxy's request ID with application logs, including the build ID and errors; watch
+upstream response times, 5xx, open files and memory across the change.
+
+1. Leave the old process serving. Start the new one on the other address. Check
+   readiness directly: return a build ID only when dependencies are usable. Both
+   versions must understand the data format during the overlap and rollback.
+2. Save the old include. Replace it by rename on the same filesystem, check the
+   configuration and gracefully reload nginx. Serialize reloads, including renewals.
+   If the check fails, restore the include. If the new version fails after reload,
+   restore it, reload again and drain the unsuccessful generation the same way.
+3. Open a **new** HTTPS connection and check the build ID. This checks the switch,
+   not the drain: an old nginx worker can still be reading a body before it even
+   connects to the old server. Wait for **all** previous workers to exit. Track
+   their process identities before reloading. Set a policy for long streams and
+   upgraded connections: a forced deadline can interrupt them.
+4. Tell the old process to [stop](#stopping-cleanly). Wait for `serve` to return
+   and inspect `Report`: `woken` should be true and `cut_off` zero. A signal sent
+   instead of `stop` is not a drain. Keep the old binary for rollback. Never
+   blindly replay a write whose response was lost; deduplication is a separate
+   application guarantee.
+
+Rehearse this locally with `python3 -B stack/server/clients/test.py --update`.
+It needs Linux with `pidfd_open`, Python 3.11+, rustc, nginx with SSL, OpenSSL, NSS
+`certutil` and curl. It uses a temporary CA, two real servers and an unprivileged
+nginx. It switches, rolls back, then switches while the old handler holds a POST.
+The test checks the response body, the upstream and status in the access log,
+worker exit and both drain reports. It does not cover a crashed proxy or a
+database migration.
 
 ## Under load
 

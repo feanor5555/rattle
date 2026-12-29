@@ -2,7 +2,7 @@
 
 Start here after [your first proof](../../docs/FIRST-PROOF.md). Each of the ten packages teaches one idea, takes a few minutes, and proves with `cargo rattle prove`. They go from easy to harder, and each one adds one idea to what the ones before it used.
 
-To work on one, copy its folder out of the repository, `cd` into it and run `cargo rattle prove`. This needs Linux, since Windows cannot prove yet. It ends in `Proved`, and `target/prove/bin/NAME` runs the program. Each page says what is promised, why the proof needs what it needs, one change that makes the proof fail and what the checker then says, and one exercise. The answer to an exercise is in `solutions/`, in a package of its own.
+To work on one, copy its folder out of the repository, `cd` into it and run `cargo rattle prove`. This needs Linux, or Windows with a [package that has a proof kit](../../docs/windows.md#cargo-rattle-prove-on-windows). It ends in `Proved`, and `target/prove/bin/NAME` runs the program on Linux. Each page says what is promised, why the proof needs what it needs, one change that makes the proof fail and what the checker then says, and one exercise. The answer to an exercise is in `solutions/`, in a package of its own.
 
 | Package | The idea |
 |---|---|

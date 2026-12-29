@@ -219,7 +219,19 @@ def main(work, https):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--https", action="store_true", help="require TLS and both HTTP versions on both paths")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--https", action="store_true", help="require TLS and both HTTP versions on both paths")
+    mode.add_argument("--update", action="store_true", help="switch between two servers behind nginx on Linux")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
-        main(Path(folder), args.https)
+        if args.update:
+            import update
+            if not hasattr(os, "pidfd_open") or not shutil.which("nginx"):
+                parser.error("--update needs Linux with pidfd_open and nginx")
+            work = Path(folder)
+            certificates(work)
+            env = {**os.environ, "STACK_OUT": folder, "STACK_BUILD_ONLY": "1"}
+            subprocess.run([STACK / "test.sh", "server"], env=env, check=True)
+            update.run(work, running)
+        else:
+            main(Path(folder), args.https)

@@ -113,6 +113,9 @@ class Base(unittest.TestCase):
         system = mock.patch.object(cargo_rattle, "IS_WINDOWS", self.windows)
         system.start()
         self.addCleanup(system.stop)
+        disk = mock.patch.object(cargo_rattle, "_ignores_case", lambda folder: False)
+        disk.start()
+        self.addCleanup(disk.stop)
         self._tmp = tempfile.TemporaryDirectory(prefix="cargo-rattle-build-")
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
@@ -141,8 +144,8 @@ class Base(unittest.TestCase):
             return run_cargo_rattle(*argv)
 
     def clean(self, folder, *argv):
-        """`clean` as the system that this really is. The tests pretend to be Linux (see `windows`), but the lock that `prove`
-        keeps is a POSIX file, which Windows has not: `clean` takes the Linux road only on Linux."""
+        """`clean` as the system that this really is. The tests pretend to be Linux (see `windows`), but Windows removes no
+        file that is open, and `clean` holds the locks of `prove` open while it removes the folder everywhere else."""
         with mock.patch.object(cargo_rattle, "IS_WINDOWS", os.name == "nt"):
             return self.run_in(folder, "clean", *argv)
 
@@ -225,6 +228,28 @@ class New(Base):
             if hint:
                 self.assertIn("try `%s`" % hint, err)
             self.assertFalse((self.work / given).exists(), given)
+
+    def test_new_refuses_names_the_compiler_reserves_before_creating_a_folder(self):
+        for name in ("crate", "extern", "self", "super", "use"):
+            code, _, err = self.run_in(self.work, "new", name)
+            self.assertEqual(code, 1, name)
+            self.assertIn("`%s` is reserved by the compiler" % name, err)
+            self.assertIn("--name", err)
+            self.assertFalse((self.work / name).exists())
+        code, _, err = self.run_in(self.work, "new", "Use")
+        self.assertEqual(code, 1)
+        self.assertNotIn("try `use`", err)
+
+    def test_init_in_a_folder_with_a_reserved_name_needs_a_name_of_its_own(self):
+        folder = self.work / "use"
+        folder.mkdir()
+        code, _, err = self.run_in(folder, "init", "--lib")
+        self.assertEqual(code, 1)
+        self.assertIn("--name", err)
+        self.assertEqual(list(folder.iterdir()), [])
+        code, _, err = self.run_in(folder, "init", "--lib", "--name", "use-tools")
+        self.assertEqual(code, 0, err)
+        self.assertTrue((folder / "src/lib.rt").is_file())
 
     def test_a_folder_with_spaces_and_umlauts_needs_a_name_of_its_own(self):
         folder = "my project/gr\u00fc\u00dfe"
@@ -962,9 +987,47 @@ class Build(Base):
         self.assertEqual(code, 101)
         self.assertIn("could not compile `hello`", err)
 
+    def test_a_source_saved_while_an_earlier_crate_compiles_is_not_cached_as_fresh(self):
+        # #538: `app_b` uses `app_a`. If `app_a` is saved while `app_a` itself is being checked, the
+        # key of `app_b` must still be the one taken before the save, so the next check compiles
+        # `app_b` again against the new `app_a` instead of counting it as up to date.
+        folder = self.two_crates()
+        app_a = folder / "crates/app_a/src/lib.rt"
+        app_b = folder / "crates/app_b/src/lib.rt"
+        app_a.write_text("pub fn a(x: u8) {}\n", encoding="utf-8")
+        app_b.write_text("pub fn b() { a(1) }\n", encoding="utf-8")
+        saved = []
+
+        def saving(command, cwd):
+            done = self.fake(command, cwd)
+            if command[1] == "bodies" and command[command.index("--crate-name") + 1] == "app_a" and not saved:
+                saved.append(1)
+                app_a.write_text("pub fn a(x: u64) {}\n", encoding="utf-8")  # saved while `app_a` compiles
+            return done
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(saved, [1])
+        # The second check must recompile `app_b` (and `app_a`): the save happened during the first
+        # check, so neither crate's recorded key may claim the new text was already checked.
+        self.fake.calls.clear()
+        code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([c[1] for c, _ in self.fake.calls if c[1] in ("interface", "bodies")],
+                         ["interface", "bodies"] * 3)
+        self.assertEqual([c[c.index("--crate-name") + 1] for c, _ in self.fake.calls
+                          if c[1] in ("interface", "bodies")], ["app_a", "app_a", "app_b", "app_b", "app", "app"])
+        # And a third check, with nothing saved since, runs nothing.
+        self.fake.calls.clear()
+        code, _, err = self.run_in(folder, "check", "--compiler", str(self.compiler))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.calls, [])
+
     def test_a_source_saved_and_undone_before_a_dependent_crate_is_not_cached_as_fresh(self):
-        # `app_b` is saved before its turn and put back before `app` is checked: `app` was checked
-        # against the interface of the text in between, so the next check compiles it again.
+        # Once a source has moved during the command, no crate whose order contains it may record a
+        # fingerprint, even if the source is undone back to the snapshotted text before that crate
+        # finishes, after reading the intermediate interface.
         folder = self.two_crates()
         app_b = folder / "crates/app_b/src/lib.rt"
         original_b = "pub fn b() -> u8 { 7 }\n"
@@ -994,6 +1057,53 @@ class Build(Base):
         self.assertEqual(code, 0, err)
         rebuilt = [c[c.index("--crate-name") + 1] for c, _ in self.fake.calls if c[1] in ("interface", "bodies")]
         self.assertEqual(rebuilt, ["app_b", "app_b", "app", "app"])
+
+    def test_a_source_saved_while_an_earlier_crate_compiles_is_not_cached_as_fresh_for_a_library_build(self):
+        # The same save during `build --lib` must not leave `app_b` cached as fresh for the new text.
+        folder = self.two_crates()
+        # `build --lib` runs `steps` once per library: the first call compiles `app_a`, the second
+        # compiles `app_b` against `app_a`'s interface. The save lands during `app_a`'s compile, so
+        # `app_b`'s key must be the one taken before the save, not the new text.
+        app_a = folder / "crates/app_a/src/lib.rt"
+        saved = []
+
+        def saving(command, cwd):
+            done = self.fake(command, cwd)
+            if command[1] == "bodies" and command[command.index("--crate-name") + 1] == "app_a" and not saved:
+                saved.append(1)
+                app_a.write_text("pub fn a(x: u64) {}\n", encoding="utf-8")
+            return done
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.build(folder, "--lib")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(saved, [1])
+        self.fake.calls.clear()
+        code, _, err = self.build(folder, "--lib")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([c[c.index("--crate-name") + 1] for c, _ in self.fake.calls
+                          if c[1] in ("interface", "bodies", "object")],
+                         ["app_a", "app_a", "app_a", "app_b", "app_b", "app_b"])
+
+    def test_a_save_that_is_undone_after_the_build_is_compiled_again(self):
+        folder = self.two_crates()
+        app_b = folder / "crates/app_b/src/lib.rt"
+        old, new = "pub fn b() { a(1) }\n", "pub fn b() { a(2) }\n"
+        app_b.write_text(old, encoding="utf-8")
+
+        def saving(command, cwd):
+            if command[1] == "bodies" and command[command.index("--crate-name") + 1] == "app_a":
+                app_b.write_text(new, encoding="utf-8")
+            return self.fake(command, cwd)
+
+        with mock.patch.object(cargo_rattle, "run_compiler", saving):
+            code, _, err = self.build(folder, "--lib")
+        self.assertEqual(code, 0, err)
+        app_b.write_text(old, encoding="utf-8")
+        self.fake.calls.clear()
+        code, _, err = self.build(folder, "--lib")
+        self.assertEqual(code, 0, err)
+        self.assertIn("app_b", [c[c.index("--crate-name") + 1] for c, _ in self.fake.calls])
 
     def test_unselected_cyclic_crates_do_not_block_building_an_unrelated_program(self):
         folder = self.project("app")

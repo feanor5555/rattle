@@ -49,18 +49,26 @@ def gmean(xs):
 
 
 def facts(r):
-    progs = [p for p in PROGRAMS if f"{RUST_SAME}/{p}" in r["run"]]
+    # Use this run's selection, not today's full list or one build that may itself be incomplete.
+    selected = set(r.get("program_lines", {}))
+    if only := r.get("args", {}).get("only"):
+        selected.update(only.split(","))
+    selected.update(k.partition("/")[2] for k in r["run"])
+    unknown = selected.difference(PROGRAMS)
+    if unknown:
+        raise SystemExit("results.json names programs this report does not know: " + ", ".join(sorted(unknown)))
+    progs = [p for p in PROGRAMS if p in selected]
+    if not progs:
+        raise SystemExit("results.json has no run times for a benchmark program")
     f = {"progs": progs, "run": {}, "build": {}, "size": {}, "proof": {}, "diag": {}, "debug": {}}
-    bests = [v for v in RUST_BUILDS if all(f"{v}/{p}" in r["run"] for p in progs)]
-    f["rust_builds"] = bests
-    for v in (RUST_DEFAULT, RUST_SAME, RUST_FAT):
-        if v not in bests:
-            raise SystemExit(f"results.json has no run times of `{v}` for every program; the `run` stage has to measure all the Rust builds")
+    variants = (*RUST_BUILDS, "rattle-O3")
     for p in progs:
-        row = {v: med(r, "run", v, p) for v in bests}
-        row["rattle-O3"] = med(r, "run", "rattle-O3", p)
+        for v in variants:
+            if f"{v}/{p}" not in r["run"]:
+                raise SystemExit(f"results.json has no run time for `{v}/{p}`; rerun the `run` stage")
+        row = {v: med(r, "run", v, p) for v in variants}
         row["ratio"] = row["rattle-O3"] / row[RUST_SAME]
-        fastest = min(bests, key=lambda v: row[v])
+        fastest = min(RUST_BUILDS, key=row.get)
         row["best_name"] = fastest
         row["ratio_best"] = row["rattle-O3"] / row[fastest]
         row["spread_rattle"] = spread(r, "run", "rattle-O3", p)
@@ -136,7 +144,7 @@ def pinning_note(r, progs):
 def text_tables(r):
     f = facts(r)
     out = []
-    out.append(f"RUN (wall s, median)  rust default | rust same work | rust same work LTO | rattle -O3 | ratio vs same work | vs fastest of {len(f['rust_builds'])} Rust builds")
+    out.append(f"RUN (wall s, median)  rust default | rust same work | rust same work LTO | rattle -O3 | ratio vs same work | vs fastest of {len(RUST_BUILDS)} Rust builds")
     for p in f["progs"]:
         x = f["run"][p]
         out.append(f"{p:13s} {x[RUST_DEFAULT]:.4f} {x[RUST_SAME]:.4f} {x[RUST_FAT]:.4f} {x['rattle-O3']:.4f}  {x['ratio']:.2f}  {x['ratio_best']:.2f} ({RUST_BUILDS[x['best_name']]})"
@@ -240,8 +248,8 @@ def render(r, label, raw=None, quiet=QUIET):
     cmax = counts[-1] if counts else 1
     plural = "s" if cmax > 1 else ""
     proof4 = f["proof"].get(f"hello@{cmax}cpu", {}).get("wall")
-    nb = len(f["rust_builds"])
-    best_names = ", ".join(RUST_BUILDS[v] for v in f["rust_builds"])
+    nb = len(RUST_BUILDS)
+    best_names = ", ".join(RUST_BUILDS.values())
     runs, warm = r["args"]["runs"], r["args"]["warmup"]
     programs = count(n, "program")
     threaded = "par_sort" in f["progs"]

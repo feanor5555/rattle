@@ -2481,6 +2481,13 @@ class PackageNames(unittest.TestCase):
         self.assertEqual(sorted(eval(devices)), sorted(B._WINDOWS_DEVICES))  # Starlark that is Python too
         self.assertIn("if name in _DEVICES:", bzl)
 
+    def test_package_name_with_triple_underscore_allows_own_and_qualified_crates(self):
+        self.assertTrue(B._crate_ok("owner___parser", "owner---parser"))
+        self.assertTrue(B._crate_ok("owner___parser___codec", "owner---parser"))
+        self.assertFalse(B._crate_ok("owner___other", "owner---parser"))
+        self.assertFalse(B._crate_ok("owner___parser___", "owner---parser"))
+        self.assertFalse(B._crate_ok("owner___parser____codec", "owner---parser"))
+
 
 class HeaderLines(unittest.TestCase):
     def test_a_long_run_of_spaces_costs_one_pass(self):

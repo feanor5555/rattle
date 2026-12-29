@@ -16,18 +16,20 @@
 //! in between (section 7.1.2), so both ends finish the closing handshake. After a write that failed, nothing
 //! more is written: part of a frame may be on the way, and on Windows a send that timed out may still arrive.
 
-use crate::close::CloseCode;
+use crate::close::{CloseCode, Error};
 use crate::connection::{Connection, State};
 use crate::decode::{Event, Message};
 use crate::encode::SendError;
 use std::io::{self, ErrorKind, Read, Write};
+use std::ops::Range;
 
 /// One end of a WebSocket over `S`, after the handshake.
 pub struct Socket<S: Read + Write> {
     stream: S,
     connection: Connection,
-    /// Bytes read and not yet given to the connection.
     buffer: Vec<u8>,
+    /// Bytes in `buffer` not yet given to the connection.
+    unread: Range<usize>,
     /// A write failed: the stream may hold part of a frame.
     broken: bool,
 }
@@ -36,7 +38,7 @@ impl<S: Read + Write> Socket<S> {
     /// A socket over `stream`, whose handshake is done. `early` are bytes
     /// read past the handshake: the first of the frames.
     pub fn new(stream: S, connection: Connection, early: Vec<u8>) -> Socket<S> {
-        Socket { stream, connection, buffer: early, broken: false }
+        Socket { stream, connection, unread: 0..early.len(), buffer: early, broken: false }
     }
 
     /// The stream, to set its timeouts, say.
@@ -72,8 +74,8 @@ impl<S: Read + Write> Socket<S> {
             if matches!(self.connection.state(), State::Closed | State::CloseReceived) {
                 return Ok(None);
             }
-            let (used, event) = match self.connection.receive(&self.buffer) {
-                Ok(found) => found,
+            let event = match self.receive() {
+                Ok(event) => event,
                 Err(error) => {
                     if let Some(frame) = self.connection.fail(error) {
                         let _ = self.write(&frame);
@@ -81,7 +83,6 @@ impl<S: Read + Write> Socket<S> {
                     return Err(io::Error::new(ErrorKind::InvalidData, error.reason()));
                 }
             };
-            self.buffer.drain(..used);
             match event {
                 Some(Event::Message(message)) => return Ok(Some(message)),
                 Some(event) => {
@@ -102,11 +103,7 @@ impl<S: Read + Write> Socket<S> {
             self.write(&frame)?;
         }
         while self.connection.state() == State::CloseSent {
-            let (used, event) = match self.connection.receive(&self.buffer) {
-                Ok(found) => found,
-                Err(error) => return Err(io::Error::new(ErrorKind::InvalidData, error.reason())),
-            };
-            self.buffer.drain(..used);
+            let event = self.receive().map_err(|error| io::Error::new(ErrorKind::InvalidData, error.reason()))?;
             if event.is_none() {
                 self.fill()?;
             }
@@ -114,11 +111,21 @@ impl<S: Read + Write> Socket<S> {
         Ok(())
     }
 
+    /// Leave the next frame in place, even when one read brought many.
+    fn receive(&mut self) -> Result<Option<Event>, Error> {
+        let (used, event) = self.connection.receive(&self.buffer[self.unread.clone()])?;
+        self.unread.start += used;
+        Ok(event)
+    }
+
     /// Reads more of the stream. Its end before a close is an error.
     fn fill(&mut self) -> io::Result<()> {
-        let mut chunk = [0u8; 8192];
+        // With no event the decoder took all the input. A failed read must
+        // leave nothing to decode, even if it wrote into the buffer.
+        self.unread = 0..0;
+        self.buffer.resize(8192, 0);
         let n = loop {
-            match self.stream.read(&mut chunk) {
+            match self.stream.read(&mut self.buffer) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 result => break result?,
             }
@@ -126,7 +133,7 @@ impl<S: Read + Write> Socket<S> {
         if n == 0 {
             return Err(io::Error::new(ErrorKind::UnexpectedEof, "the connection ended before a close"));
         }
-        self.buffer.extend_from_slice(&chunk[..n]);
+        self.unread.end = n;
         Ok(())
     }
 

@@ -133,6 +133,30 @@ def chooses (code : List Byte) : Option Bool :=
 #guard chooses [0x0F#8, 0x2A#8, 0x00#8] == some true
 #guard chooses [0xF3#8, 0x0F#8, 0x2A#8, 0x00#8] == some false
 
+-- PUSH ES in 32-bit code, and AAA there, for each vendor.
+#guard [[0x06#8], [0x37#8]].map (fun code => [Vendor.intel, .amd].map fun vendor =>
+  let d := dialect (registers [] 0#64 .none [] .code32) (cpu vendor)
+  (ruleOf d code).map (choosesOutcome d · code)) == [[some true, some true], [some false, some true]]
+
+/-! Flags that an instruction leaves undefined may each be 0 or 1, also if it has more than one result. -/
+
+/-- The flags and AX that AAS may leave in 32-bit code on AMD, if AX is 0x1F02 and AF is set. -/
+def aas : Except String (List (List String)) := do
+  let state := "10" :: "1f02" :: List.replicate (15 + windowWords) "0"
+  let all ← answer (manual [] .amd) (" ".intercalate ("32:3f" :: "0" :: state))
+  return (all.splitOn " | ").map fun one => ((one.splitOn " ").drop 2).take 2
+
+-- CF and AF are set. PF, ZF, SF and OF are open, for both results.
+#guard match aas with
+  | .error _ => false
+  | .ok all => all.eraseDups.length == 32 && ["1d0c", "1e0c"].all fun ax =>
+    ["11", "15", "51", "91", "811", "8d5"].all fun flags => all.contains [flags, ax]
+
+/-! Code has the mode and the segments that `cpu.c` gives it. -/
+
+#guard [(CodeSize.code64, Mode.long64), (.code32, .compat32), (.code16, .compat16)].all fun (size, mode) =>
+  (registers [] 0#64 .none [] size).mode == mode
+
 /-! An estimate may be what the processor gave, if that is within the bound of the manual, and else only the exact one. -/
 
 /-- The elements that RCPPS xmm0, xmm1 may give for 3 in the lowest one, if the processor gave `given`. -/

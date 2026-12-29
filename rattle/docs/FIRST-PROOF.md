@@ -14,7 +14,7 @@ Each command and each output below was run on a clean Ubuntu 24.04 with no netwo
 - 4 GB of free disk: 0.3 GB to download and 3.5 GB unpacked. The one option that checks everything again, `--recheck` in the section [What a yes says](#what-a-yes-says), needs 10 GB more.
 - No Rust, no Cargo and no other tool. If you have Cargo, `cargo rattle` works as written below. If you do not, write `cargo-rattle` for it. It is the same program.
 
-Windows can compile and run Rattle, but it cannot prove yet. [The last section](#on-windows) says what to do there.
+On Windows you can compile and run Rattle, and prove with a package that has a proof kit. [The last section](#on-windows) says what such a proof covers.
 
 ## 1. Install Rattle
 
@@ -308,7 +308,7 @@ $ target/prove/bin/mid
 
 The four answers are right now. The proof covers all the inputs that `requires` allows, not only these four.
 
-A proof says that the code keeps its contract. It does not say whether the contract says enough. `cargo rattle strength` (preview 4 or later, Linux only) asks that of each `pub fn`: does the contract allow only one result for each input? It asks no function without `pub`, so write `pub fn midpoint` in place of `fn midpoint`, and ask:
+A proof says that the code keeps its contract. It does not say whether the contract says enough. `cargo rattle strength` (preview 4 or later) asks that of each `pub fn`: does the contract allow only one result for each input? It asks no function without `pub`, so write `pub fn midpoint` in place of `fn midpoint`, and ask:
 
 ```console
 $ cargo rattle strength
@@ -464,7 +464,7 @@ $ target/prove/bin/spikes
 
 The same tactic proves every goal now, because the invariant gave it the fact that it needed.
 
-You can also let `cargo rattle prove --fill` (preview 4 or later, Linux only) guess the invariant. Take yours away and ask:
+You can also let `cargo rattle prove --fill` (preview 4 or later) guess the invariant. Take yours away and ask:
 
 ```console
 $ rm proofs/Invariants.antt
@@ -548,7 +548,9 @@ The yes also rests on things that the checker cannot check about itself:
 
 ## On Windows
 
-The Windows package compiles and runs Rattle programs. It does not prove them. There is no model of Windows yet, so the compiler refuses every proof step for that target, and a program made there comes with no guarantee. For proofs, use Linux.
+The Windows package compiles and runs Rattle programs. There is no model of Windows yet, so the compiler refuses every proof step for that target, and an `.exe` comes with no guarantee.
+
+If the package has a folder `prove`, `cargo-rattle prove` works there as in the sections above. (In a Command Prompt write `del proofs\Invariants.antt` for `rm proofs/Invariants.antt`.) What it proves is the program for x86-64 Linux, and it [says so each time](windows.md#cargo-rattle-prove-on-windows). So the proved program that it makes, `target/prove/bin/mid` in section 4, doesn't run on Windows. `cargo-rattle run` makes one that does, and no proof covers that one. Without that folder, use Linux for proofs.
 
 Whether the Linux package works inside WSL 2 has not been tried.
 
@@ -576,7 +578,7 @@ build.cmd double.rt double.exe
 double.exe
 ```
 
-`build.cmd` prints the compiler command that it runs, then a note that nothing was proved. The program prints `Hello, Rattle! Twice 21 is 42.` The contract is not checked on Windows. The [Windows page](windows.md) says what else works and what does not.
+`build.cmd` prints the compiler command that it runs, then a note that nothing was proved. The program prints `Hello, Rattle! Twice 21 is 42.` `build.cmd` checks no contract. The [Windows page](windows.md) says what else works and what does not.
 
 ## Where to go next
 

@@ -55,4 +55,19 @@ theorem storeWritesEightBytes :
       (fun s => memIs s 0x2000 0xAABBCCDDEEFF0011 && s.mem 0x1FFF == none
         && s.mem 0x2008 == none && memIs s 0x1000 0x1111111111111111) = true := by decide
 
+-- The low two bytes agree. The wider store also changes an absent byte to zero.
+theorem storeWidth :
+    let half := store (initSt 0) 1 0x1000 510
+    let wide := store (initSt 0) 2 0x1000 510
+    half.mem 0x1000 = some 0xfe ∧ half.mem 0x1001 = some 1 ∧
+    wide.mem 0x1000 = half.mem 0x1000 ∧ wide.mem 0x1001 = half.mem 0x1001 ∧
+    half.mem 0x1002 = none ∧ wide.mem 0x1002 = some 0 := by decide
+
+-- A halfword can end at the last address. One byte farther and the second byte wraps.
+theorem storeAtEnd :
+    let last := store (initSt 0) 1 0xfffffffffffffffe 0x1234
+    let wrap := store (initSt 0) 1 0xffffffffffffffff 0x1234
+    last.mem 0xffffffffffffffff = some 0x12 ∧ last.mem 0 = none ∧
+    wrap.mem 0 = some 0x12 ∧ wrap.mem (2^64) = none := by decide
+
 end A64Test

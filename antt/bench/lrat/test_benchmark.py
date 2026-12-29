@@ -61,7 +61,15 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(front.split("abbrev p0")[1], back.split("abbrev p0")[1])
         self.assertCountEqual(front.splitlines(), back.splitlines())
 
+    def test_equation(self):
+        text = benchmark.equation(3)
+        self.assertIn("equation : (x0 x1 x2 : ℕ) → (bit_xor (bit_xor x0 x1) x2)"
+                      " ≡ (bit_xor (bit_xor x2 x1) x0)", text)
+        self.assertTrue(text.endswith("equation x0 x1 x2 = by_bits (reify atom) refl\n"))
+
     def test_invalid_input(self):
+        with self.assertRaises(ValueError):
+            benchmark.equation(0)
         with self.assertRaises(ValueError):
             benchmark.mismatch(0)
         with self.assertRaises(ValueError):

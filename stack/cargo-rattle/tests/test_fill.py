@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""What fill.py reads and writes, with no prover. That a guess is right or wrong is the prover's to say."""
+"""What fill.py reads and writes. With a proof kit, check the guessed interval and a stalled loop too."""
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import shutil
 import signal
@@ -140,6 +141,72 @@ class Fill(unittest.TestCase):
         self.assertEqual(fill.base(loop), ["now.i ≤ length now.args.xs.now"])
         self.assertEqual(loop.measure, "(length now.args.xs - now.i)")
 
+    def test_a_local_limit_can_be_fixed_or_move(self):
+        for decl, body in [("let cap", "i += 1;"), ("let mut cap", "cap -= 1;")]:
+            with self.subTest(decl=decl):
+                _, loop = one("fn f(limit: usize) { let mut i = 0; " + decl + ": usize = limit; "
+                              "'walk: while i < cap && i != 4 { " + body + " } }")
+                self.assertEqual(loop.name, "walk")
+                self.assertEqual(loop.measure, "(now.cap - now.i)")
+                self.assertEqual(fill.base(loop), ["now.i ≤ now.cap"] +
+                                 (["now.cap ≤ now.cap-initial"] if "mut" in decl else []))
+
+    def test_counting_down_to_a_bound_or_zero(self):
+        for guard, distance in [("n > 0", "now.n"), ("n != 0", "now.n"),
+                                ("n > floor", "(now.n - now.args.floor)"), ("n != 7", None)]:
+            with self.subTest(guard=guard):
+                _, loop = one(f"fn f(mut n: u32, floor: u32) {{ while {guard} {{ n -= 1; }} }}")
+                self.assertEqual(loop.measure, distance)
+
+    def test_a_block_guard_bounds_the_offset_and_measures_what_is_left(self):
+        for guard, field in (("4 <= size - used", "loop-size"), ("size-used>=width", "loop-size"),
+                             ("width <= size - used && more", "loop-width")):
+            with self.subTest(guard=guard):
+                _, loop = one(f"fn f(size: usize, width: usize, more: bool) {{ let mut used = 0; "
+                              f"while {guard} {{ used += width; }} }}")
+                self.assertEqual(loop.field, field)
+                self.assertEqual(fill.base(loop), ["now.used ≤ now.args.size"])
+                self.assertEqual(loop.measure, "(now.args.size - now.used)")
+
+    def test_a_block_can_end_at_the_length_of_a_slice(self):
+        for guard in ("text.len() - end > 32", "32 <= text.len() - end", "32 < text.len() - end"):
+            with self.subTest(guard=guard):
+                _, loop = one(f"fn f(text: &[u8]) {{ let mut end = 0; while {guard} {{ end += 32; }} }}")
+                self.assertEqual(loop.field, "loop-text")
+                self.assertEqual(fill.base(loop), ["now.end ≤ length now.args.text.now"])
+                self.assertEqual(loop.measure, "(length now.args.text - now.end)")
+
+    def test_the_first_variable_names_a_block_loop(self):
+        _, loop = one("fn f(n: u32) { let w = 4; let mut i = 0; while w <= n - i { i += w; } }")
+        self.assertEqual(loop.field, "loop-w")
+        _, loop = one("fn f() { let mut i = 0u32; while 16 - i >= 4 { i += 4; } }")
+        self.assertEqual((loop.field, loop.measure), ("loop-i", "(16 - now.i)"))
+
+    def test_a_label_does_not_number_an_inferred_field_of_the_same_name(self):
+        f = next(fill.functions("fn f(n: u32) { let mut i = 0; "
+                                "'n: while 2 <= n - i { i += 2; } while n - i >= 1 { i += 1; } }"))
+        self.assertEqual([loop.field for loop in fill.loops(f)], ["n", "loop-n"])
+        f = next(fill.functions("fn f(n: u32) { let mut i = 0; "
+                                "'given: while 2 <= n - i { i += 2; } 'given: while i < n { i += 1; } }"))
+        self.assertEqual([loop.field for loop in fill.loops(f)], ["loop-given", "loop-given-2"])
+
+    def test_each_partition_stops_at_its_own_end(self):
+        f, loop = one("""pub fn cut(xs: &[u8], k: u8) -> usize
+            ensures before { (j : ℕ) → j < result → left xs.now j k }
+            ensures after { (t : ℕ) → result ≤ t → right xs.now t k }
+            ensures untouched { (j : ℕ) → j < k → property result j }
+        {
+            let mut low = 0;
+            let mut high = xs.len();
+            while low < high { if xs[low] < k { low += 1; } else { high -= 1; } }
+            low
+        }""")
+        self.assertEqual(fill.partitions(f, loop, {("cut", "in_bounds-xs")}), [
+            "now.high ≤ length now.args.xs.now",
+            "(j : ℕ) → j < now.low → left now.args.xs.now j now.args.k",
+            "(t : ℕ) → now.high ≤ t → right now.args.xs.now t now.args.k",
+        ])
+
     def test_a_range_over_a_list_is_a_walk_over_it(self):
         f, loop = one("pub fn f(xs: &[u32]) { for i in 0..xs.len() { } }")
         self.assertEqual(loop.left, "(drop now.i now.args.xs.now)")
@@ -273,6 +340,124 @@ def load_cargo_rattle():
     return module
 
 
+@unittest.skipUnless((Path(os.environ.get("RATTLE_COMPILER", ".")) / "prove/KIT.json").is_file(),
+                     "needs a compiler package with proofs")
+class CheckedInterval(unittest.TestCase):
+    def test_a_whole_block_must_fit_and_the_counter_must_advance(self):
+        source = """#[total]
+pub fn first_tail(size: u32) -> u32
+    ensures extent { result ≤ size }
+    ensures tail { size - result < 4 }
+{
+    let mut offset = 0;
+    'blocks: while 4 <= size - offset { offset += 4; }
+    offset
+}
+
+#[total]
+pub fn first_short(size: usize, chunk: usize) -> usize
+    requires { 0 < chunk }
+    ensures extent { result ≤ size }
+    ensures tail { size - result < chunk }
+{
+    let mut consumed = 0;
+    while size - consumed >= chunk { consumed += chunk; }
+    consumed
+}
+
+#[total]
+pub fn remainder(size: u32) -> u32
+    ensures { result < 2 }
+{
+    let mut used = 0;
+    'given: while size - used >= 2 { used += 2; }
+    size - used
+}
+
+#[total]
+pub fn toward(text: &[u8], start: usize) -> usize
+    requires { start < length text.now }
+    ensures extent { result ≤ length text.now }
+    ensures tail { length text.now - result ≤ 32 }
+{
+    let mut end = start;
+    while text.len() - end > 32 { end += 32; }
+    end
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "proofs").mkdir()
+            (root / "Rattle.json").write_text('{"name":"blocks","version":"0.1.0",'
+                                              '"crates":{"blocks":{"path":".","deps":["std"]}}}', encoding="utf-8")
+            (root / "proofs/Lib.antt").write_text(fill.DEFAULT + "\n", encoding="utf-8")
+            program = root / "src/lib.rt"
+            program.write_text(source, encoding="utf-8")
+            cmd = [sys.executable, "-B", load_cargo_rattle().__file__, "prove", "--offline", "--no-cache", "-j", "1"]
+            run = subprocess.run([*cmd, "--fill"], cwd=root, capture_output=True, text=True, timeout=600, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(program.read_text(encoding="utf-8"), source)
+            wrong = source.replace("offset += 4", "offset += 5").replace("consumed += chunk", "consumed += 0")
+            program.write_text(wrong.replace("end += 32", "end += 34"), encoding="utf-8")
+            run = subprocess.run([*cmd, "--message-format", "json"], cwd=root,
+                                 capture_output=True, text=True, timeout=600, check=False)
+            self.assertEqual(run.returncode, 101, run.stderr)
+            goals = {r["name"] for r in map(json.loads, run.stdout.splitlines()) if r["reason"] == "goal"}
+            self.assertIn("blocks-preserved", goals)
+            self.assertIn("loop-size-smaller", goals)
+            self.assertIn("loop-text-preserved", goals)
+
+    def test_an_interval_is_checked_and_must_shrink(self):
+        source = """ghost { from native.List use get_elem? as at_index };
+
+#[total]
+pub fn before(xs: &[u8], stop: u8) -> usize
+    ensures seen { (j : ℕ) → j < result → (v : ℕ) → at_index xs.now j ≡ Some v → v < stop }
+{
+    let mut pos = 0;
+    while pos < xs.len() && xs[pos] < stop { pos += 1; }
+    pos
+}
+
+#[total]
+pub fn trim(xs: &[u8]) -> usize
+    ensures range { result ≤ length xs.now }
+{
+    let mut start = 0;
+    let mut end = xs.len();
+    while start < end {
+        if xs[start] == 0 { start += 1; } else { end -= 1; }
+    }
+    start
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "proofs").mkdir()
+            (root / "Rattle.json").write_text('{"name":"trim","version":"0.1.0",'
+                                              '"crates":{"trim":{"path":".","deps":["std"]}}}', encoding="utf-8")
+            (root / "proofs/Lib.antt").write_text(fill.DEFAULT + "\n", encoding="utf-8")
+            program = root / "src/lib.rt"
+            program.write_text(source, encoding="utf-8")
+            cmd = [sys.executable, "-B", load_cargo_rattle().__file__, "prove", "--offline", "--no-cache", "-j", "2"]
+
+            def prove(*flags):
+                return subprocess.run([*cmd, *flags], cwd=root, capture_output=True, text=True, timeout=600)
+
+            guessed = prove("--fill")
+            self.assertEqual(guessed.returncode, 0, guessed.stderr)
+            self.assertEqual(program.read_text(encoding="utf-8"), source)
+            self.assertTrue((root / "proofs/Invariants.antt").is_file())
+            program.write_text(source.replace("start += 1", "start += 0"), encoding="utf-8")
+            stalled = prove("--message-format", "json")
+            self.assertEqual(stalled.returncode, 101, stalled.stderr)
+            rows = [json.loads(line) for line in stalled.stdout.splitlines()]
+            self.assertEqual(rows[-1]["verdict"], "refused")
+            self.assertIn("loop-start-smaller", [r["name"] for r in rows if r["reason"] == "goal"])
+
+
 class Writing(unittest.TestCase):
     """What cargo-rattle does with the files that a search found."""
 
@@ -343,7 +528,7 @@ time.sleep(60)
 """
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "`prove` is for Linux only")
+@unittest.skipUnless(sys.platform.startswith(("linux", "win32")), "nobody has tried this elsewhere")
 class Stopped(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -370,17 +555,31 @@ class Stopped(unittest.TestCase):
             self.assertLess(time.monotonic(), end, "it did not come to pass")
             time.sleep(0.05)
 
+    def wait_for_trial(self, run, log):
+        """Until a trial of RUN has said who it is in LOG. How long the start takes is the machine's: this compiles
+        cargo-rattle and copies the package, which on a busy machine took over 30 seconds. So it has no time limit
+        of its own; a search that ends, or ten minutes without a trial, fail."""
+        end = time.monotonic() + 600
+        while not (log.is_file() and log.read_text().endswith("\n")):
+            self.assertIsNone(run.poll(), "the search ended before it started a trial")
+            self.assertLess(time.monotonic(), end, "no trial after ten minutes")
+            time.sleep(0.05)
+
     def proofs(self):
         return {p.name: p.read_bytes() for p in (self.p / "proofs").iterdir()}
 
-    def stop_the_final_run(self, how):
+    def start_the_final_run(self):
         self.lib.write_bytes(b"old\r\n")
         run = self.start("final")
         self.wait_for((self.where / "ready").is_file)
-        run.send_signal(how)
-        run.wait(30)
         return run
 
+    def stop_the_final_run(self, how=None):
+        run = self.start_the_final_run()
+        run.kill() if how is None else run.send_signal(how)
+        run.wait(30)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs signals and /proc")
     def test_a_signal_in_the_proof_after_the_search_puts_every_byte_back(self):
         for how in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             with self.subTest(how.name):
@@ -389,7 +588,20 @@ class Stopped(unittest.TestCase):
                 self.assertEqual(self.proofs(), {"Lib.antt": b"old\r\n"})
                 self.assertFalse((self.p / "target/fill-pending").exists())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs signals and /proc")
     def test_a_stopped_search_leaves_no_trial_running(self):
+        self.a_stopped_search_leaves_no_trial_running(signal.SIGTERM, signal.SIGKILL)
+
+    @unittest.skipUnless(os.name == "nt", "the jobs of Windows")
+    def test_on_windows_a_stopped_search_leaves_no_trial_running(self):
+        self.a_stopped_search_leaves_no_trial_running(signal.SIGTERM)  # which ends a process at once there
+
+    @unittest.skipUnless(os.name == "nt", "the process 4 is the system itself on Windows only")
+    def test_on_windows_a_process_that_may_not_be_opened_runs(self):
+        """The next `--fill` would take the files of a search that somebody else runs for left over."""
+        self.assertTrue(load_cargo_rattle()._process_runs(4))
+
+    def a_stopped_search_leaves_no_trial_running(self, *ways):
         (self.p / "src/lib.rt").write_text(LOOPING, encoding="utf-8")
         (self.p / "Rattle.json").write_text('{"name": "f"}', encoding="utf-8")
         self.lib.write_text(fill.DEFAULT + "\n", encoding="utf-8")
@@ -398,24 +610,31 @@ class Stopped(unittest.TestCase):
         log = self.where / "log"
 
         def running(pid):
+            if os.name == "nt":
+                return load_cargo_rattle()._process_runs(pid)
             try:
                 return "State:\tZ" not in Path("/proc/%d/status" % pid).read_text()
             except OSError:
                 return False
 
-        for how in (signal.SIGTERM, signal.SIGKILL):
+        for how in ways:
             with self.subTest(how.name):
                 log.unlink(missing_ok=True)
                 run = self.start("search")
-                self.wait_for(lambda: log.is_file() and log.read_text().endswith("\n"))
-                trials = [int(line) for line in log.read_text().split()]
-                run.send_signal(how)
-                run.wait(30)
                 try:
-                    self.wait_for(lambda: not any(map(running, trials)))
+                    self.wait_for_trial(run, log)
+                    trials = [int(line) for line in log.read_text().split()]
+                    run.send_signal(how)
+                    run.wait(30)
+                    try:
+                        self.wait_for(lambda: not any(map(running, trials)))
+                    finally:
+                        for pid in filter(running, trials):
+                            os.kill(pid, how)
                 finally:
-                    for pid in filter(running, trials):
-                        os.kill(pid, signal.SIGKILL)
+                    # A round that failed leaves no search behind, whose trial would write into the next one's log.
+                    run.kill()
+                    run.wait()
 
     def note(self):
         """What the next `prove` says, up to where it would start to prove."""
@@ -438,15 +657,27 @@ class Stopped(unittest.TestCase):
         return said.getvalue()
 
     def test_the_next_run_names_what_a_killed_one_left(self):
-        self.stop_the_final_run(signal.SIGKILL)
+        self.stop_the_final_run()
         self.assertEqual(sorted(self.proofs()), ["Invariants.antt", "Lib.antt"])
         said = self.note()
         self.assertIn("proofs/Invariants.antt and proofs/Lib.antt: unproved guesses", said)
         self.assertEqual(sorted(self.proofs()), ["Invariants.antt", "Lib.antt"], "it is only told of")
         self.assertNotIn("unproved guesses", self.note(), "once is enough")
 
+    def test_a_run_that_still_goes_is_no_killed_one(self):
+        run = self.start_the_final_run()
+        self.assertNotIn("unproved guesses", self.note())
+        self.assertIsNone(run.poll(), "to ask whether it runs must not end it")
+
+    def test_a_number_that_no_process_can_have_stops_nothing(self):
+        self.stop_the_final_run()
+        record = self.p / "target/fill-pending"
+        _, rest = record.read_text().split("\n", 1)
+        record.write_text("%d\n%s" % (1 << 70, rest))
+        self.note()
+
     def test_what_the_user_has_changed_is_not_called_a_guess(self):
-        self.stop_the_final_run(signal.SIGKILL)
+        self.stop_the_final_run()
         self.lib.write_bytes(b"mine\n")
         (self.p / "proofs/Invariants.antt").write_bytes(b"mine too\n")
         self.assertNotIn("unproved guesses", self.note())

@@ -184,7 +184,13 @@ impl Database {
                     return engine::read(&self.tables, &statement, params);
                 }
                 let mut next = self.tables.clone();
-                let output = engine::run(&mut next, &statement, params)?;
+                let (output, changed) = engine::run_changed(&mut next, &statement, params)?;
+                // A statement that left every table as it was has nothing to write, and learning that by comparing
+                // the two would read every table whole: the engine has said it already. So the comparison below is
+                // for a statement that changed something, and for a file that may not hold what this handle holds.
+                if !changed && !self.unsettled {
+                    return Ok(output);
+                }
                 if next != self.tables || self.unsettled {
                     Self::save(&self.path, &next, &mut self.unsettled)?;
                     self.tables = next;

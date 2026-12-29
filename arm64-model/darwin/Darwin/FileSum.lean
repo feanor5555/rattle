@@ -335,21 +335,13 @@ theorem accepted_read (s : State) (lib : Nat → Prop) (space err : Nat) (cell w
   · intro a _ _ outside
     have no : ¬ ((s.regs 1).toNat ≤ a ∧ a < (s.regs 1).toNat + (s.regs 2).toNat) :=
       fun hit => outside ⟨_,List.mem_singleton_self _,hit⟩
-    simp only [pair,reply,store]
-    rw [if_neg]
-    intro bad
-    have d : (BitVec.ofNat 64 a - s.regs 1).toNat < 2 := bad.2
-    rw [BitVec.toNat_sub,BitVec.toNat_ofNat] at d
-    omega
+    exact store_outside s 1 (s.regs 1) w a room
+      (show a < (s.regs 1).toNat ∨ (s.regs 1).toNat + 2 ≤ a by omega)
   · refine ⟨⟨len,trivial⟩,⟨rfl,len,?_⟩,by decide,rfl⟩
     intro i hi
     change i < 2 at hi
-    have delta : (BitVec.ofNat 64 ((s.regs 1).toNat + i) - s.regs 1).toNat = i := by
-      rw [BitVec.toNat_sub,BitVec.toNat_ofNat]
-      omega
-    have valid : (s.regs 1).toNat + i < 2^64 := by omega
     change (store s 1 (s.regs 1) w).mem ((s.regs 1).toNat+i) = _
-    simp only [store,delta,valid]
+    rw [store_byte s 1 (s.regs 1) w i room hi]
     match i with
     | 0 => rfl
     | 1 => rfl
@@ -555,12 +547,16 @@ theorem line_sound {t : State} {n : Nat} (ok : checkLine t n = true) :
   simp only [checkLine,Bool.and_eq_true,beq_iff_eq] at ok
   exact ⟨ok.1.1.2,ok.1.2,bytes_ok _ _ ok.2⟩
 
+theorem line_bound {t : State} {n : Nat} (ok : checkLine t n = true) : n ≤ 510 := by
+  simp only [checkLine, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ok.1.1.1
+
 /-- The completion predicate records the obligations after the first write request. -/
-def TraceWith (completion : List Nat → List (BitVec 8) → State → State → Prop)
-    (moves : Nat → State → State → Prop) (budget : Nat) (route : State → State → Prop) (b : ByteArray) (w : Word) (plan : List Nat) (last : State) : Prop :=
+def TraceValue (value : Word → Nat) (completion : List Nat → List (BitVec 8) → State → State → Prop)
+    (moves : Nat → State → State → Prop) (budget : Nat) (route : State → State → Prop) (initial : State) (entry : Word) (w : Word) (plan : List Nat) (last : State) : Prop :=
   ∃ s src t,
-    Startup.Result (init b) 0xc314 ∧
-    route (init b) s ∧ callAt s readTarget = true ∧ s.regs 0 = 3 ∧
+    Startup.Result initial entry ∧
+    route initial s ∧ callAt s readTarget = true ∧ s.regs 0 = 3 ∧
     s.regs 2 = 8 ∧
     ReadRequires privateCell 4096 s cell ∧
     ReadReturn privateCell 4096 107 s (pair s w) cell
@@ -569,9 +565,17 @@ def TraceWith (completion : List Nat → List (BitVec 8) → State → State →
       (.ok 2 [[w.extractLsb' 0 8,w.extractLsb' 8 8]])) ∧
     moves (s.regs 1).toNat (pair s w) src ∧
     (∃ k < budget, run k src = some t ∧ callAt t writeTarget = true) ∧
-    request t (lineBytes (sumOf w)) ∧
-    (∀ n ≤ 510, request t (lineBytes n) → sumOf w = n) ∧
-    completion plan (lineBytes (sumOf w)) t last
+    request t (lineBytes (value w)) ∧
+    (∀ n ≤ 510, request t (lineBytes n) → value w = n) ∧
+    completion plan (lineBytes (value w)) t last
+
+def TraceFrom (completion : List Nat → List (BitVec 8) → State → State → Prop)
+    (moves : Nat → State → State → Prop) (budget : Nat) (route : State → State → Prop) (initial : State) (entry : Word) (w : Word) (plan : List Nat) (last : State) : Prop :=
+  TraceValue sumOf completion moves budget route initial entry w plan last
+
+def TraceWith (completion : List Nat → List (BitVec 8) → State → State → Prop)
+    (moves : Nat → State → State → Prop) (budget : Nat) (route : State → State → Prop) (b : ByteArray) (w : Word) (plan : List Nat) (last : State) : Prop :=
+  TraceFrom completion moves budget route (init b) 0xc314 w plan last
 
 def TraceFor := TraceWith Completed
 
@@ -583,6 +587,42 @@ def Evidence (b : ByteArray) (w : Word) (plan : List Nat) (last : State) : Prop 
 def atReadRequest (s : State) : Bool :=
   callAt s readTarget && s.regs 0 == 3 && s.regs 2 == 8 && readReady s
 
+theorem trace_value {value : Word → Nat} {completion : List Nat → List (BitVec 8) → State → State → Prop}
+    {moves : Nat → State → State → Prop} {budget : Nat} {route : State → State → Prop} {initial : State} {entry : Word}
+    {s t last : State} {w : Word} {plan : List Nat}
+    (entryOk : Startup.Result initial entry)
+    (steps : route initial s) (rdy : atReadRequest s = true)
+    (reach : ∃ u, moves (s.regs 1).toNat (pair s w) u ∧
+      (∃ k < budget, run k u = some t) ∧ callAt t writeTarget = true)
+    (check : checkLine t (value w) = true)
+    (done : request t (lineBytes (value w)) → completion plan (lineBytes (value w)) t last) :
+    TraceValue value completion moves budget route initial entry w plan last := by
+  simp [atReadRequest] at rdy
+  obtain ⟨⟨⟨atRead,fd⟩,cap⟩,room⟩ := rdy
+  obtain ⟨src,feedOk,⟨k,lt,runs⟩,called⟩ := reach
+  have pre := read_ready s cap room
+  have req := line_sound check
+  refine ⟨s,src,t,entryOk,
+    steps,atRead,fd,cap,pre,pair_return _ w cap pre,?_,feedOk,
+    ⟨k,lt,runs,called⟩,req,?_,done req⟩
+  · intro lib space err cell
+    have len : 2 ≤ (s.regs 2).toNat := by rw [cap]; decide
+    exact accepted_read s lib space err cell w len (Nat.le_trans (Nat.add_le_add_left len _) pre.fits)
+  · intro n bound other
+    exact unique_sum (line_bound check) bound req other
+
+theorem trace_from {completion : List Nat → List (BitVec 8) → State → State → Prop}
+    {moves : Nat → State → State → Prop} {budget : Nat} {route : State → State → Prop} {initial : State} {entry : Word}
+    {s t last : State} {w : Word} {plan : List Nat}
+    (entryOk : Startup.Result initial entry)
+    (steps : route initial s) (rdy : atReadRequest s = true)
+    (reach : ∃ u, moves (s.regs 1).toNat (pair s w) u ∧
+      (∃ k < budget, run k u = some t) ∧ callAt t writeTarget = true)
+    (check : checkLine t (sumOf w) = true)
+    (done : request t (lineBytes (sumOf w)) → completion plan (lineBytes (sumOf w)) t last) :
+    TraceFrom completion moves budget route initial entry w plan last :=
+  trace_value (value := sumOf) entryOk steps rdy reach check done
+
 theorem trace_with {completion : List Nat → List (BitVec 8) → State → State → Prop}
     {moves : Nat → State → State → Prop} {budget : Nat} {route : State → State → Prop} {b : ByteArray}
     {s t last : State} {w : Word} {plan : List Nat}
@@ -593,20 +633,8 @@ theorem trace_with {completion : List Nat → List (BitVec 8) → State → Stat
       (∃ k < budget, run k u = some t) ∧ callAt t writeTarget = true)
     (check : checkLine t (sumOf w) = true)
     (done : request t (lineBytes (sumOf w)) → completion plan (lineBytes (sumOf w)) t last) :
-    TraceWith completion moves budget route b w plan last := by
-  simp [atReadRequest] at rdy
-  obtain ⟨⟨⟨atRead,fd⟩,cap⟩,room⟩ := rdy
-  obtain ⟨src,feedOk,⟨k,lt,runs⟩,called⟩ := reach
-  have pre := read_ready s cap room
-  have req := line_sound check
-  refine ⟨s,src,t,Startup.file_sum_entry _ (matches_loaded _ _ _ entryOk),
-    steps,atRead,fd,cap,pre,pair_return _ w cap pre,?_,feedOk,
-    ⟨k,lt,runs,called⟩,req,?_,done req⟩
-  · intro lib space err cell
-    have len : 2 ≤ (s.regs 2).toNat := by rw [cap]; decide
-    exact accepted_read s lib space err cell w len (Nat.le_trans (Nat.add_le_add_left len _) pre.fits)
-  · intro n bound other
-    exact unique_sum (by unfold sumOf; omega) bound req other
+    TraceWith completion moves budget route b w plan last :=
+  trace_from (Startup.file_sum_entry _ (matches_loaded _ _ _ entryOk)) steps rdy reach check done
 
 theorem finish_trace {moves : Nat → State → State → Prop} {budget : Nat} {route : State → State → Prop} {b : ByteArray}
     {s t last : State} {w : Word} {plan : List Nat}

@@ -283,6 +283,11 @@ def prove_package(compiler: str | pathlib.Path, pkg_dir: pathlib.Path, target_di
     }
 
 
+def unexpected_right(row: dict) -> bool:
+    status = row["right"]["status"]
+    return status != "error" and status != row["expected_right"]
+
+
 def summarize(rows: list[dict]) -> dict:
     proved = sum(1 for r in rows if r["right"]["status"] == "proved")
     refused = sum(1 for r in rows if r["right"]["status"] == "refused")
@@ -301,6 +306,7 @@ def summarize(rows: list[dict]) -> dict:
         "proved": proved,
         "refused": refused,
         "errors": errors,
+        "unexpected_right": sum(unexpected_right(r) for r in rows),
         "bugs_caught": bugs_caught,
         "wrong_proved": wrong_proved,
     }
@@ -316,6 +322,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     meta = json.loads((HERE / "trials.json").read_text(encoding="utf-8"))
+    for m in meta:
+        if m.get("expected_right") not in ("proved", "refused"):
+            print(f"error: {m['id']}: expected_right must be proved or refused", file=sys.stderr)
+            return 2
     if args.only:
         want = set(args.only)
         meta = [m for m in meta if m["id"] in want]
@@ -336,7 +346,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"wrong={wrong['status']:7s} ({wrong['wall_seconds']:5.2f}s)",
                 flush=True,
             )
-            return {"id": tid, "module": m["module"], "item": m["item"], "right": right, "wrong": wrong}
+            return {
+                "id": tid, "module": m["module"], "item": m["item"],
+                "expected_right": m["expected_right"], "right": right, "wrong": wrong,
+            }
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
             futs = [pool.submit(run_pair, m) for m in meta]
@@ -344,15 +357,27 @@ def main(argv: list[str] | None = None) -> int:
                 rows.append(fut.result())
 
     rows.sort(key=lambda r: r["id"])
+    for row in rows:
+        tid = row["id"]
+        for side in ("right", "wrong"):
+            result = row[side]
+            if result["status"] == "error":
+                print(f"{tid}/{side}: error: {result['errors'][0]}", file=sys.stderr)
+        if unexpected_right(row):
+            print(f"{tid}/right: expected {row['expected_right']}, got {row['right']['status']}", file=sys.stderr)
+        if row["wrong"]["status"] == "proved":
+            print(f"{tid}/wrong: expected refused, got proved", file=sys.stderr)
     stats = summarize(rows)
     print(
         f"\ntrials: {stats['total']} | proved: {stats['proved']} | refused: {stats['refused']} "
         f"| errors: {stats['errors']} | planted bugs caught: {stats['bugs_caught']}/{stats['proved']} "
-        f"| wrong proved: {stats['wrong_proved']}"
+        f"| wrong proved: {stats['wrong_proved']} | unexpected right: {stats['unexpected_right']}"
     )
     if args.out:
         args.out.write_text(json.dumps({"summary": stats, "trials": rows}, indent=2) + "\n", encoding="utf-8", newline="\n")
-    return 1 if (stats["wrong_proved"] > 0 or stats["errors"] > 0 or stats["bugs_caught"] < stats["proved"]) else 0
+    if stats["unexpected_right"] or stats["wrong_proved"] or stats["errors"] or stats["bugs_caught"] < stats["proved"]:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

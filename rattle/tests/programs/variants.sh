@@ -1,5 +1,6 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
+# Modified by the Rattle Foundation contributors, 2026.
 # SPDX-License-Identifier: Apache-2.0
 
 # Checks that each broken variant fails for its own reason, and that a harmless edit beside it still proves.
@@ -1208,7 +1209,8 @@ check_in_copy() {
     touch "$work/passed"
 }
 
-programs=${VARIANTS:-"quadratic vec counter promised guard endless dekker queue cat echo variable cp linux replace cancel later separate families shapes lending steps triples marks allowing local destructors set allocator chosen noting writers operations boxes macros hello pointers lent_fields any impl_trait keyed text tied asm_identity assuming importing contract_mutations"}
+# `vec` is the example program. `vectors` changes Vec itself in alloc.
+programs=${VARIANTS:-"quadratic vec vectors counter promised guard endless dekker queue cat echo variable cp linux replace cancel later separate families shapes lending steps triples marks allowing local destructors set allocator chosen noting writers operations boxes macros hello pointers lent_fields any impl_trait keyed text tied asm_identity assuming importing contract_mutations library_callers"}
 for program in $programs; do
     while (($(jobs -r | wc -l) >= 4)); do wait -n || true; done
     check_in_copy $program > "$work/$program.log" 2>&1 &

@@ -1,13 +1,102 @@
 # A check on another machine
 
-In 50 merges on `main`, **187,936 of 252,693** units had unchanged inputs
-in the model below. The mean share per merge was **74.37%**, the median
-99.72%, the range 0% to 100%. Even the coarser count gave 54.15%.
-The stopping rule in [#449](https://github.com/rattle-foundation/rattle/issues/449)
-is below half. That leaves a reason to try sharing results in CI.
-It gives no reason to trust a stored verdict. The proposal below is unbuilt.
+**74.37%** is the mean share of modeled units with unchanged inputs
+across 50 hypothetical full checks on `main`. It includes work that CI
+already skips. It says nothing about time saved.
 
-## Repeat the count
+On the same PR heads, **0 of 259,547 job seconds** met the stricter
+test below. No dispatched proof or test job in the sample mapped to a
+wholly unchanged input group. Mixed groups accounted for 10,181 seconds.
+Individual targets could still match. This measurement cannot predict
+the benefit of a store. The proposal below is unbuilt.
+
+## What the pull requests ran
+
+I matched the 50 merges in [#732](https://github.com/rattle-foundation/rattle/pull/732)
+to GitHub Actions runs, following up on
+[#449](https://github.com/rattle-foundation/rattle/issues/449), now part of
+[#14](https://github.com/rattle-foundation/rattle/issues/14).
+Run this from a full clone with Python 3.10 or newer. It reads Git and
+the [job snapshot](proof-reuse-jobs.json) offline.
+
+```sh
+python3 tools/ci/proof_job_reuse.py
+```
+
+| Job group | Jobs | Seconds | Seconds in mixed groups | Seconds in wholly unchanged groups |
+| --- | ---: | ---: | ---: | ---: |
+| Rattle proof shards | 61 | 141,382 | 0 | 0 |
+| Rattle test shards | 39 | 105,792 | 0 | 0 |
+| AnTT quick tests and shards | 11 | 9,701 | 9,701 | 0 |
+| AnTT release and library checks | 2 | 1,749 | 0 | 0 |
+| Stack tests | 20 | 923 | 480 | 0 |
+| Total | 133 | 259,547 | 10,181 | 0 |
+
+Only 25 PRs had such jobs. On those 25 the full check model gives
+96,049 of 126,345 units unchanged (76.02% mean per merge). Keeping
+the job population and rule fixed gives 0 of 133 jobs unweighted and
+0 of 259,547 seconds weighted. The change from 74% reflects selection
+and a stricter unit of comparison. Weighting alone cannot explain it.
+
+The [counter](../../tools/ci/proof_job_reuse.py) uses the five input
+groups below. Each shard is a subset of its group. Without an inventory
+of the inputs and timings of every target in that shard, credit its
+elapsed time only if **every** modeled unit in the group is unchanged.
+The same rule covers the affected stack crates, the quick and sharded
+AnTT crate tests and the directories checked by the release job. Count
+the release job once, including the build, setup and warm check. Never
+multiply seconds by the number of checks or assume equal cost per unit.
+Crediting every mixed group instead gives 10,181 of 259,547 seconds
+(3.92%). Neither figure measures hits or bounds real savings.
+
+Four PRs (#629, #650, #679 and #702) account for all 247,174 seconds
+of nonempty Rattle shards. The model drops every Bazel unit on each.
+For example, #702 touched `rattle/bazel/step_cache_test.sh`, inside
+the compiler input tree. Even a test script there costs the whole
+group. Measuring per-target inputs on those runs would tell more than
+adding further documentation changes to the sample.
+
+### How to audit the sample
+
+* On 28 December 2026 I queried GitHub under
+  `repos/rattle-foundation/rattle/`. For each second parent in the
+  window below I used `actions/runs?event=pull_request&head_sha=SHA&per_page=30`.
+  All results fit one page per head. Keep the newest successful
+  `.github/workflows/ci.yml` run (all 50 heads matched). This excludes
+  three older cancellations and one older success. The PR number comes
+  from the merge subject. The script checks the full head SHA and
+  compares the changed paths from the branch point with those of the
+  eventual merge. They agree for all 50. The merge and first parent
+  supply the input model. The temporary checkout and base at run time
+  could have differed.
+* For each run use `actions/runs/ID/jobs?filter=all&per_page=100`.
+  I checked the returned length against `total_count` and each job's
+  run ID, head and completed status. Keep only the run's final
+  `run_attempt` (eight runs reached attempt 2). Of 1,319 records,
+  44 belonged to earlier attempts and 744 more were skipped. The
+  snapshot gives these counts per run and lists each remaining job as
+  ID, name, conclusion, `started_at`, `completed_at` and optional log
+  marker. All 531 succeeded. The counter rejects duplicate IDs.
+* [The matrix](../../tools/ci/bazel_select.py) creates a job even
+  for zero targets. For every Rattle shard named `1 of 1` I checked
+  `actions/jobs/ID/logs` for the selector's empty result. All ten
+  (#667, #688, #697, #710 and #715, both kinds) had it. Their 1,320
+  seconds stay in total CI time only. The other 388 jobs outside the
+  model took 91,308 seconds. They include compiler builds, Lean,
+  selection, lint, script tests, planted bugs and the final gate.
+* Sum finish minus start per job in UTC. Missing endpoints exclude
+  a job from both sides of the timed comparison (none here). Parallel
+  jobs each contribute their own elapsed time. No steps, queue waits
+  or run totals are added. The mapped jobs cover 259,547 of 352,175
+  seconds (73.70%). These are runner durations including overhead.
+  Measuring time saved needs paired runs with and without reuse,
+  including transfer and verification costs.
+
+## Repeat the full check count
+
+Across all 50 merges, **187,936 of 252,693** units had unchanged
+inputs. The median share was 99.72%, the range 0% to 100%. The coarser
+mean was 54.15%. Both means clear the original 50% threshold in #449.
 
 From the repository root with Git, Python 3.10 or newer and full history, run
 
@@ -69,7 +158,10 @@ The JSON also gives the five counts separately for each merge.
 * Follow workspace members and local Cargo path dependencies, including
   dev dependencies, with [the planner's](../../tools/ci/plan.py) reverse
   walk. Use the crate list and edges from `stack/test.sh` with
-  [stack_scope.py](../../tools/ci/stack_scope.py). Count each directory
+  [stack_scope.py](../../tools/ci/stack_scope.py). Charge changes in
+  `docs/templates/project-yaml/` to `antt-cli` (its template test) and
+  `rattle/examples/http/grammar/` to `stack/http` (the heads and spec
+  checks), including reverse dependencies. Count each directory
   checked by the release AnTT command in `ci.yml` once. The everyday spec
   check joined during the sample. A change to that workflow, its setup
   actions, the planner or the step list drops all groups.

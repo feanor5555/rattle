@@ -22,7 +22,7 @@
 //! request's handler to finish needs more workers than it has waiting.
 
 use crate::{
-    closing, ends_at_close, parse_more, pull, refusal, sweep, Call, Conn, Drain, DrainPlace, End, Handle, Handler, Patience, Plain,
+    closing, dated, ends_at_close, parse_more, pull, refusal, sweep, Call, Conn, Drain, DrainPlace, End, Handle, Handler, Patience, Plain,
     Server, Shared, CONTINUE, DRAIN_TIME, MAX_BODY, MAX_DRAIN, MAX_REQUESTS, MAX_UPGRADED, TIMEOUT,
 };
 use http::chunked::{self, Decoder};
@@ -166,17 +166,23 @@ fn start_threads(ctx: &Arc<Ctx>, listeners: Vec<std::net::TcpListener>, loops: &
         // (A worker is not joined: it may be in a handler that never ends, and `serve` need not wait for it.)
         start(ctx, format!("{}-work{index}", ctx.config.name), move || ours.workers.run())?;
     }
+    // All are counted before the first starts: one that gives up at once must not find itself the last.
+    let count = listeners.len();
+    ctx.accepting.store(count, Ordering::SeqCst);
+    ctx.loops.store(count, Ordering::SeqCst);
     for (index, listener) in listeners.into_iter().enumerate() {
-        ctx.accepting.fetch_add(1, Ordering::SeqCst);
-        ctx.loops.fetch_add(1, Ordering::SeqCst);
         let ours = Arc::clone(ctx);
         match start(ctx, format!("{}-loop{index}", ctx.config.name), move || run_loop(ours, listener)) {
             Ok(thread) => loops.push(thread),
             Err(error) => {
-                ctx.accepting.fetch_sub(1, Ordering::SeqCst);
-                ctx.loops.fetch_sub(1, Ordering::SeqCst);
+                ctx.accepting.fetch_sub(count - index, Ordering::SeqCst);
+                ctx.loops.fetch_sub(count - index, Ordering::SeqCst);
                 return Err(error);
             }
+        }
+        #[cfg(test)]
+        if index + 1 < count && ctx.shared.slow_loops.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
     Ok(())
@@ -511,7 +517,7 @@ fn turn_away(shared: &Arc<Shared>, live: &Rc<Live>, socket: std::net::TcpStream,
     if socket.set_nonblocking(true).is_err() {
         return;
     }
-    let _ = (&socket).write(&closing(response).to_bytes());
+    let _ = (&socket).write(&closing(dated(response)).to_bytes());
     let Some(place) = DrainPlace::take(shared) else { return sweep(&socket) };
     let Ok(stream) = TcpStream::from_std(socket) else { return };
     let live = LiveGuard::new(live);
@@ -714,11 +720,12 @@ async fn run(io: &Io, booking: &mut Booking) -> io::Result<End<Response>> {
                 _ => return Ok(End::Switch(answer.response, buffer)),
             };
             // A refused switch still answers a `HEAD` with no body.
-            let refusal = closing(refusal);
+            let refusal = closing(dated(refusal));
             io.put(&if answer.head { refusal.to_head_bytes() } else { refusal.to_bytes() }).await?;
             return Ok(End::Answered);
         }
-        let response = if keep { answer.response } else { closing(answer.response) };
+        let response = dated(answer.response);
+        let response = if keep { response } else { closing(response) };
         if response.is_streamed() {
             if !send_streamed(io, &response, answer.head).await? || !keep {
                 return Ok(End::Answered);
@@ -882,7 +889,7 @@ async fn send_streamed(io: &Io, response: &Response, head: bool) -> io::Result<b
     let has_body = !head && response.has_body();
     let mut next = if has_body { Some(next_piece(io, response).await?) } else { None };
     if let Some(Some(Err(_))) = next {
-        io.put(&closing(Response::text(500, "internal server error")).to_bytes()).await?;
+        io.put(&closing(dated(Response::text(500, "internal server error"))).to_bytes()).await?;
         return Ok(false);
     }
     let mut out = response.to_head_bytes();

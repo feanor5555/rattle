@@ -18,7 +18,6 @@ alloc::object::unproved::into_parts: result
 alloc::vec::<Vec<T, A> as Extend<T>>::extend: self
 alloc::vec::<Vec<T, A>>::allocator: result
 alloc::vec::extending::<Vec<T, A> as Extend<&'a T>>::extend: self
-alloc::vec::growing::<Vec<[T; N]>>::into_flattened: result
 alloc::vec::unproved::<Vec<T, A>>::spare_capacity_mut: result, self
 arena::<Arena<P> as Deref>::deref: result
 arena::<Arena<P>>::new_in: result

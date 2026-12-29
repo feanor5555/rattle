@@ -63,6 +63,7 @@ jobs:
       contents: read
     outputs:
       go: ${{ steps.queue.outputs.go }}
+      date: ${{ steps.queue.outputs.date }}
       said: ${{ steps.queue.outputs.said }}
       tag: ${{ steps.release.outputs.tag }}
       linux_url: ${{ steps.release.outputs.linux_url }}
@@ -78,7 +79,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          REQUESTED_DATE: ${{ inputs.date }}
         run: |
+          # A queued shard may start on the next UTC day. Pick one seed calendar for the whole matrix.
+          python3 -B tools/ci/free_night.py seeds --date "$REQUESTED_DATE" --github-output "$GITHUB_OUTPUT"
           python3 -B tools/ci/free_night.py queue --repo "$REPO" --own nightly-fuzz.yml nightly-packages.yml --limit 4 --github-output "$GITHUB_OUTPUT"
       - id: release
         if: ${{ steps.queue.outputs.go == 'true' }}
@@ -116,7 +120,7 @@ jobs:
         env:
           BUILD: ${{ steps.package.outputs.build }}
           INDEX: ${{ matrix.index }}
-          DATE: ${{ inputs.date }}
+          DATE: ${{ needs.gate.outputs.date }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
@@ -163,7 +167,7 @@ jobs:
         env:
           BUILD: ${{ steps.package.outputs.build }}
           INDEX: ${{ matrix.index }}
-          DATE: ${{ inputs.date }}
+          DATE: ${{ needs.gate.outputs.date }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |

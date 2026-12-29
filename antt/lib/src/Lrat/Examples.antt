@@ -2,8 +2,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 from std.Binary use Bin, from_ℕᵇ
-from std.Bool use false, true
-from std.List use List, [], ◌∷◌
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], get_or, ◌∷◌
 from std.Lrat use Clause, Formula, Proof, Sat, Valuation, add, delete, finish, sound, stop, verify
 from std.Lrat.Decide use agrees
 from std.Nat use ℕ
@@ -66,6 +66,24 @@ after_conflict :
     verify chain (finish [ n 1, n 2, n 3, n 4, n 5, n 6, n 7, n 8, n 9, n 10, n 1 ]) ≡ false
 after_conflict = refl
 
--- No assignment is excluded for a row on which the functions disagree.
-different : agrees (λ a b. a) (λ a b. b) ≡ false
+-- Deleting takes a learned clause away even if an older one had its identifier.
+replaced :
+    verify chain (add (n 1) [ (n 2, true) ] [ n 1, n 2 ] (delete (n 1) (finish hints))) ≡ false
+replaced = refl
+
+-- Of two entries with one identifier, the first counts.
+first_entry : verify ((n 1, [ (n 2, true) ]) ∷ chain) (finish hints) ≡ false
+first_entry = refl
+
+-- The functions of two and of three inputs differ on one row each.
+different : agrees 2 (λ xs. get_or xs 0 false && get_or xs 1 false) (λ xs. false) ≡ false
 different = refl
+
+last_row :
+    agrees 3 (λ xs. (get_or xs 0 false && get_or xs 1 false) && get_or xs 2 false) (λ xs. false)
+    ≡ false
+last_row = refl
+
+-- A constant function has no inputs, and its one row is the empty clause.
+no_inputs : agrees 0 (λ xs. true) (λ xs. true) ≡ true
+no_inputs = refl

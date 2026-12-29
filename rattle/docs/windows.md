@@ -7,7 +7,7 @@ Short version:
 - Every release has a package for Windows, `rattle-x86_64-windows.zip` on the [releases page](https://github.com/rattle-foundation/rattle/releases): `rattle.exe`, `rattle_host.dll`, the standard library, `cargo-rattle`, `build.cmd` and examples. To install it for your own user, run `irm https://rattlefoundation.org/install.ps1 | iex` in PowerShell (it needs Python 3.11 or later on `PATH`), or use the [Scoop bucket](https://github.com/rattle-foundation/scoop-bucket).
 - GitHub also builds that package from a commit once a week, and tests it on a Windows runner ([how](../../docs/ci.md#the-windows-package)). That zip is an artifact of the run, for testing, and not a release.
 - To build `rattle.exe` yourself takes a Linux x86-64 machine and a Windows x86-64 machine.
-- The programs it makes run on Windows. **Nothing about them is proved**: [a model](../../win-model/win-user/README.md) of 88 Windows functions exists, but no proof uses it yet, so the compiler refuses every proof step for Windows. A build with no proof [checks each index, sum, division and shift as the program runs](#bounds-and-overflow-checks).
+- The programs it makes run on Windows. **Nothing about them is proved**: [a model](../../win-model/win-user/README.md) of 88 Windows functions exists, but no proof uses it yet, so the compiler refuses every proof step for Windows. `cargo rattle prove` runs there with a package that has a proof kit (a `prove` folder), and what it proves is [the program for x86-64 Linux](#cargo-rattle-prove-on-windows). A build with no proof [checks each index, sum, division and shift as the program runs](#bounds-and-overflow-checks).
 - It is a preview. [`docs/project/FUNCTIONALITY-CHECKLIST.yaml`](../../docs/project/FUNCTIONALITY-CHECKLIST.yaml) lists "The Rattle compiler runs on Windows" and "Compile programs for Windows x86-64 and ARM64" ([#30](https://github.com/rattle-foundation/rattle/issues/30)) as `No`.
 
 ## Download `rattle.exe`
@@ -16,7 +16,7 @@ Take `rattle-x86_64-windows.zip` and `SHA256SUMS` from the release page, check t
 
     certutil -hashfile rattle-x86_64-windows.zip SHA256
 
-Open a Command Prompt in the folder it made and run `build.cmd hello.rt hello.exe`, then `hello.exe`. For a project, put the folder on your `PATH` and run `cargo-rattle new hello` (it needs Python 3.11 or later), then `cargo-rattle run` and `cargo-rattle build --release` in `hello`. [`cargo-rattle.exe`](../../stack/cargo-rattle/windows/launcher.rs) is what lets `cargo rattle ...` find the script. `cargo-rattle prove` says that nothing is proved on Windows and exits with 1.
+Open a Command Prompt in the folder it made and run `build.cmd hello.rt hello.exe`, then `hello.exe`. For a project, put the folder on your `PATH` and run `cargo-rattle new hello` (it needs Python 3.11 or later), then `cargo-rattle run` and `cargo-rattle build --release` in `hello`. [`cargo-rattle.exe`](../../stack/cargo-rattle/windows/launcher.rs) is what lets `cargo rattle ...` find the script. `cargo-rattle prove` needs [a proof kit](#cargo-rattle-prove-on-windows). In a package without one it says so and exits with 1.
 
 The package has the layout that [the layout page](package-layout.md) describes. The workflow `windows-package.yml` makes the same layout from the tree: it unpacks the zip, runs [`tests/windows/build`](../tests/windows/build/README.md), and runs `cargo-rattle new`, `run` and `build --release` with it.
 
@@ -162,6 +162,17 @@ systems with Rust is mostly right here too. These are the places where one that 
 same program that agree. It ran on Windows 11 on 24 December 2026, and was compared with rustc 1.97.1. It doesn't cover everything
 that `std` has.
 
+## `cargo rattle prove` on Windows
+
+`cargo-rattle prove` checks the contracts of your package on Windows too, if the compiler package has a proof kit: a folder `prove` with the results for its own `rattle.exe`. A package without one says so and proves nothing.
+
+| | |
+|---|---|
+| Covered | The program for `x86_64-linux`, made of the files that a build on Linux reads, by the same steps as there. If a source file is found on Windows by a name that Linux finds nothing by, as `Geo.rt` for `mod geo;`, `prove` refuses. [One rare case](../../stack/cargo-rattle/README.md#prove-a-package) is left |
+| Not covered | Every `.exe`, also the one that `cargo-rattle build` makes of the same package: its machine code, the calls into Windows, and each file `NAME.windows.rt`. `cargo-rattle status` lists those files |
+
+Each `Proved` names the target and says that it is not for Windows. In the JSON it is `target` of [the last line](../../stack/cargo-rattle/PROVE-JSON.md#the-last-line).
+
 ## What is missing
 
 Taken from the pages named in each row. The numbers are those of the day they were measured.
@@ -169,7 +180,7 @@ Taken from the pages named in each row. The numbers are those of the day they we
 | Gap | What is true today |
 |---|---|
 | A signed download | None. The release's zip, which `install.ps1` and Scoop take, and the one that GitHub builds of the tree each week for testing are not signed, so Windows may warn you |
-| Proofs | None for Windows. `--unproved` is required, and a step that makes or checks a proof refuses `--target x86_64-windows`. A `rattle.exe` has no verdict. The roadmap aims at level A2 here: calls into the OS would be stated assumptions. [`win-model/win-user`](../../win-model/win-user/README.md) states them for 88 functions and is tested on one machine, but no proof uses it yet, and nothing models how Windows loads a program |
+| Proofs | None of a program for Windows. `--unproved` is required, and a step that makes or checks a proof refuses `--target x86_64-windows`. A `rattle.exe` has no verdict. The roadmap aims at level A2 here: calls into the OS would be stated assumptions. [`win-model/win-user`](../../win-model/win-user/README.md) states them for 88 functions and is tested on one machine, but no proof uses it yet, and nothing models how Windows loads a program |
 | The compiler on Windows | A preview, built by cross-compiling. The checklist says `No` |
 | The standard library | Most system calls have no Windows body yet and answer `-38` (`ENOSYS`). Programs that reach one can fail to link and say which |
 | Programs | Of 441 test programs, 18 are not run on Windows (they say `#![targets("x86_64-linux")]`, or link C or Rust code, or need a signal). Of the 423 that run, 416 give the expected result and 7 are known to fail: raw socket options, `read_vectored` of a pipe, `dup2` onto descriptors 1 and 2, `TcpStream::try_clone`, `UnixStream::pair` and file attributes. Measured on `main` 54f640de4. [The list with each cause](../tests/windows/programs/README.md) |

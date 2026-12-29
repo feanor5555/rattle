@@ -69,13 +69,20 @@ SIGNED = re.compile(r"^i(8|16|32|64|128|size)$")
 
 
 class Loop:
-    def __init__(self, name, kind, header, at, end):
-        self.name, self.kind, self.header, self.at, self.end = name, kind, header, at, end
+    def __init__(self, name, kind, header, at, end, label=None):
+        self.name, self.label = label or name, label
+        self.kind, self.header, self.at, self.end = kind, header, at, end
         self.bounds = []  # what a `while` test bounds, as clauses
+        self.upper = None  # a local that bounds the unvisited part from the right
         self.list = None  # the whole list, as the invariant names it
         self.index = None  # how far the loop has come, as the invariant says it
         self.left = None  # what is left of the list
         self.measure = None
+
+    @property
+    def field(self):
+        """As in derivation's loop_name: `given` is reserved for the function's own record."""
+        return self.name if self.label and self.label != "given" else "loop-" + self.name
 
 
 class Function:
@@ -185,13 +192,36 @@ def functions(source):
         yield Function(m.group(1), params, result, clauses, text[brace + 1:closing(text, brace)])
 
 
+def _local_before(f, name, at):
+    return re.compile(r"\blet\s+(?:mut\s+)?%s\b" % re.escape(name)).search(mask(f.body), 0, at)
+
+
+def _block_guard(f, guard, at):
+    """Name and bound to *try* for a whole block. Subtraction needs offset ≤ limit even on the last test."""
+    distance = r"(\w+)(\s*\.\s*len\s*\(\s*\))?\s*-\s*([A-Za-z_]\w*)"
+    remaining = re.fullmatch(distance + r"\s*>=?\s*\w+", guard)
+    if remaining:
+        limit, length, counter = remaining.groups()
+        width = None
+    else:
+        reverse = re.fullmatch(r"(\w+)\s*<=?\s*" + distance, guard)
+        if not reverse:
+            return None
+        width, limit, length, counter = reverse.groups()
+    # Derivation names the loop after the first variable it tests, not necessarily the moving one.
+    name = counter if limit.isdecimal() else limit
+    if width and not width.isdecimal() and (width in f.params or _local_before(f, width, at)):
+        name = width
+    return name, (counter, "<", limit, length)
+
+
 def loops(f):
     """The loops of a function, each with the list that it walks, if this can tell. A second loop of one name is
     `NAME-2`, as the compiler calls it."""
     seen = {}
 
     def named(loop):
-        seen[loop.name] = count = seen.get(loop.name, 0) + 1
+        seen[loop.field] = count = seen.get(loop.field, 0) + 1
         if count > 1:
             loop.name = "%s-%d" % (loop.name, count)
         return loop
@@ -204,7 +234,7 @@ def loops(f):
             if not h:
                 continue
             var, source = h.group(1), h.group(2).strip()
-            loop = Loop(label or var, "for", header, m.start(), end)
+            loop = Loop(var, "for", header, m.start(), end, label)
             s = re.match(r"^&?\s*(\w+)\s*(\.\s*(iter|bytes)\s*\(\s*\))?$", source)
             if s and s.group(1) in f.params:
                 loop.list = "now.args.%s.now" % s.group(1)
@@ -221,18 +251,32 @@ def loops(f):
                     loop.left = "(drop %s %s)" % (loop.index, loop.list)
             yield named(loop)
         elif word == "while":
-            found = [re.match(r"^(\w+)\s*<\s*(\w+)\s*(\.\s*len\s*\(\s*\))?$", part.strip()) for part in header.split("&&")]
-            if not found[0]:
-                continue
-            var = found[0].group(1)
-            loop = Loop(label or var, "while", header, m.start(), end)
+            # A descending counter gives a distance too. Keep the first comparison's left
+            # operand for the name, even when it is the upper end of the interval.
+            parts = header.split("&&")
+            found = []
+            for part in parts:
+                test = re.fullmatch(r"(\w+)\s*(<|>|!=)\s*(\w+)(\s*\.\s*len\s*\(\s*\))?", part.strip())
+                found.append(test.groups() if test else None)
+            if found[0]:
+                name = found[0][0]
+            else:
+                block = _block_guard(f, parts[0].strip(), m.start())
+                if not block:
+                    continue
+                name, bound = block
+                found = [bound]
+            var = found[0][0]
+            loop = Loop(name, "while", header, m.start(), end, label)
             loop.index = "now.%s" % var
             measures = []
             for i, h in enumerate(found):
-                if not h or h.group(2) not in f.params:
+                if not h:
                     continue
-                counter, over = h.group(1), h.group(2)
-                if h.group(3):
+                counter, op, over, length = h
+                if op != "<" or over not in f.params:
+                    continue
+                if length:
                     whole = "now.args.%s.now" % over
                     measures.append("(length now.args.%s - now.%s)" % (over, counter))
                     loop.bounds.append("now.%s ≤ length %s" % (counter, whole))
@@ -242,8 +286,38 @@ def loops(f):
                 else:
                     measures.append("(now.args.%s - now.%s)" % (over, counter))
                     loop.bounds.append("now.%s ≤ now.args.%s" % (counter, over))
-            loop.measure = " + ".join(measures) or None
+            if measures:
+                loop.measure = " + ".join(measures)
+            else:
+                interval(f, loop, *found[0])
             yield named(loop)
+
+
+def interval(f, loop, counter, op, stop, length):
+    """Try the distance between two local values, without guessing what initialized either."""
+    if length or (op == "!=" and stop != "0"):
+        return
+    if stop.isdecimal():
+        other = stop
+    elif stop in f.params:
+        other = "now.args." + stop
+    elif _local_before(f, stop, loop.at):
+        other = "now." + stop
+    else:
+        return
+    low, high = "now." + counter, other
+    if op != "<":
+        low, high = high, low
+    if low != "0":
+        loop.bounds.append("%s ≤ %s" % (low, high))
+    # A moving end may cease to be equal to e.g. the original slice length. Its
+    # entry value is in the invariant record but not in the measure record.
+    top = stop if op == "<" else counter
+    if top in local_variables(f, loop):
+        loop.bounds.append("%s ≤ %s-initial" % (high, high))
+        if op == "<":
+            loop.upper = high
+    loop.measure = high if low == "0" else "(%s - %s)" % (high, low)
 
 
 def local_variables(f, loop):
@@ -375,6 +449,29 @@ def spec_bodies(specs):
     return found
 
 
+def partitions(f, loop, goals):
+    """Try both settled parts of a search together. Neither need hold for the undecided middle."""
+    if loop.kind != "while":
+        return []
+    clauses = []
+    if loop.upper:
+        # A bound relative to the entry value suffices for many loops. Relating it to the
+        # indexed slice also exposes a bad starting value at initialization, not at the read.
+        slices = [p for p, ty in f.params.items() if re.match(r"&\s*\[", ty) and
+                  (f.name, "in_bounds-" + p) in goals]
+        if len(slices) == 1:
+            clauses.append("%s ≤ length now.args.%s.now" % (loop.upper, slices[0]))
+    for clause in f.clauses:
+        # The index needn't be named i, nor the lookup get_elem?. Keep the whole
+        # predicate (including any further binders) rather than reconstructing it.
+        guarded = re.match(r"^\((\w+)\s*:\s*ℕ\)\s*→\s*(?:(\1\s*<\s*result)|result\s*≤\s*\1)\s*→", clause)
+        if guarded:
+            boundary = loop.index if guarded.group(2) else loop.upper
+            if boundary:
+                clauses.append(re.sub(r"(?<![\w.\-])result(?![\w\-])", boundary, with_arguments(clause, f)))
+    return clauses
+
+
 def candidates(f, loop, specs):
     """The clauses to try for one loop, most likely first."""
     local = local_variables(f, loop)
@@ -473,9 +570,9 @@ def record(crate, source, ghosts, chosen):
         text += ["", "abbrev pub %s {𝓁} : %s-given {𝓁, _}" % (name, name), "%s = record {" % name]
         for loop, clauses in parts:
             said = " × ".join("(%s)" % c for c in clauses) or "⊤"
-            text.append("  loop-%s = λ now. %s;" % (loop.name, said))
+            text.append("  %s = λ now. %s;" % (loop.field, said))
             if loop.measure:
-                text.append("  loop-%s-measure = λ now. %s;" % (loop.name, loop.measure))
+                text.append("  %s-measure = λ now. %s;" % (loop.field, loop.measure))
         text.append("}")
     return "\n".join(text) + "\n"
 
@@ -602,44 +699,51 @@ def search(package, prover, parallel, log):
         if not first[1]:
             return None, "a trial run stopped with no open goal:\n" + prover.said[-1500:]
         refused = {function for function, _ in first[1]}
-        todo = {}
+        todo, split = {}, {}
         for f in functions(source):
             if f.name not in refused:
                 continue
             found = [(loop, candidates(f, loop, specs)) for loop in loops(f) if loop.index]
-            found = [(loop, cs) for loop, cs in found if base(loop) or cs]
+            found = [(loop, cs) for loop, cs in found if base(loop) or loop.measure or cs]
             if found:
                 todo[f.name] = found
+                for loop, _ in found:
+                    extra = partitions(f, loop, first[1])
+                    if extra:
+                        split[loop] = extra
         if not todo:
             return None, "no loop here has a shape that this knows"
 
-        def attempt(chosen):
-            return prover.prove({"Lib.antt": LEMMAS, "Invariants.antt": record(crate, specs_text, ghosts, chosen)})
-
-        def with_one(name, i, clause):
-            chosen = {n: [(loop, base(loop)) for loop, _ in parts] for n, parts in todo.items()}
-            loop = chosen[name][i][0]
-            chosen[name][i] = (loop, base(loop) + ([clause] if clause else []))
-            return attempt(chosen)
-
-        plain = with_one(next(iter(todo)), 0, None)
-        if plain[0]:
-            return {"Lib.antt": LEMMAS, "Invariants.antt": record(crate, specs_text, ghosts,
-                    {n: [(loop, base(loop)) for loop, _ in parts] for n, parts in todo.items()})}, prover.runs
-        jobs = [(name, i, c) for name, parts in todo.items() for i, (_, cs) in enumerate(parts) for c in cs]
-        with ThreadPoolExecutor(parallel) as pool:
-            results = list(pool.map(lambda job: with_one(*job), jobs))
-        kept = {n: [(loop, base(loop)) for loop, _ in parts] for n, parts in todo.items()}
-        for (name, i, clause), (_, goals, broken) in zip(jobs, results):
-            loop = todo[name][i][0]
-            bad = broken or any(g[0] == name and g[1] in ("loop-%s-init" % loop.name, "loop-%s-preserved" % loop.name)
-                                for g in goals)
-            log("%s %s loop-%s: %s" % ("drop" if bad else "keep", name, loop.name, clause))
-            if not bad:
-                kept[name][i][1].append(clause)
         def files_of(chosen):
             return {"Lib.antt": LEMMAS, "Invariants.antt": record(crate, specs_text, ghosts, chosen)}
 
+        def starting(extra):
+            return {n: [(loop, base(loop) + extra.get(loop, [])) for loop, _ in parts] for n, parts in todo.items()}
+
+        # This is an additional proposal, not a premise for the ordinary search.
+        if split:
+            proposal = files_of(starting(split))
+            if prover.prove(proposal)[0]:
+                return proposal, prover.runs
+        plain = files_of(starting({}))
+        if prover.prove(plain)[0]:
+            return plain, prover.runs
+
+        def with_one(name, i, clause):
+            chosen = starting({})
+            chosen[name][i][1].append(clause)
+            return prover.prove(files_of(chosen))
+        jobs = [(name, i, c) for name, parts in todo.items() for i, (_, cs) in enumerate(parts) for c in cs]
+        with ThreadPoolExecutor(parallel) as pool:
+            results = list(pool.map(lambda job: with_one(*job), jobs))
+        kept = starting({})
+        for (name, i, clause), (_, goals, broken) in zip(jobs, results):
+            loop = todo[name][i][0]
+            bad = broken or any(g[0] == name and g[1] in ("%s-init" % loop.field, "%s-preserved" % loop.field)
+                                for g in goals)
+            log("%s %s %s: %s" % ("drop" if bad else "keep", name, loop.field, clause))
+            if not bad:
+                kept[name][i][1].append(clause)
         files = files_of(kept)
         proved, goals, broken = prover.prove(files)
         if not proved:

@@ -17,6 +17,7 @@ musl=x86_64-unknown-linux-musl
 # in the folder of a stage, since Cargo compiles here what a stage wrote
 workspace=build/stage2/image-build
 image=build/cargo/$musl/release/image
+dev_image=build/cargo/$musl/dev-image/image
 
 name() {
   echo "${1##*[/:]}"
@@ -307,8 +308,18 @@ lay_out_image() {
 # variables. Cargo still reads its configuration files.
 # What it compiles is stage 1's, which may name any file, so Cargo runs under $RUN_UNDER and writes only
 # below $workspace. A stage may have left a link there, so it starts from nothing.
+#
+# `build_image dev-image` makes $dev_image instead, for work on the compiler: it is built sooner and runs
+# slower. The mark in it goes into every compiler that is linked with it, release.sh refuses that one, and
+# bootstrap.sh never makes one.
 build_image() {
-  local built=$workspace/target/$musl/release/image
+  local profile=${1:-release} mark=() dest=$image
+  case $profile in
+    release) ;;
+    dev-image) mark=(--cfg dev_image); dest=$dev_image ;;
+    *) echo "error: there is no image $profile" >&2; return 1 ;;
+  esac
+  local built=$workspace/target/$musl/$profile/image
   rm -rf $workspace
   lay_out_image
   require_plain_files build/stage2/{antt.shims,rattle.imports}
@@ -316,11 +327,11 @@ build_image() {
   mkdir $workspace/tmp
   ${RUN_UNDER:-} env -i -C ../antt PATH="$PATH" HOME="$HOME" TMPDIR="$PWD/$workspace/tmp" ${CARGO_HOME:+"CARGO_HOME=$CARGO_HOME"} ${RUSTUP_HOME:+"RUSTUP_HOME=$RUSTUP_HOME"} \
     RUSTFLAGS="$RUSTFLAGS" RUSTC_WRAPPER="$RUSTC_WRAPPER" \
-    cargo rustc --release --offline --target $musl --target-dir "$PWD/$workspace/target" \
-    --manifest-path "$PWD/$workspace/Cargo.toml" --bin image -- -Lnative=. -Clink-arg=--build-id=sha1
+    cargo rustc --profile "$profile" --offline --target $musl --target-dir "$PWD/$workspace/target" \
+    --manifest-path "$PWD/$workspace/Cargo.toml" --bin image -- -Lnative=. -Clink-arg=--build-id=sha1 "${mark[@]}"
   require_plain_files $workspace/Cargo.lock $built
   require_same_crates $workspace/Cargo.lock
-  install -D $built $image
+  install -D $built $dest
 }
 
 # link COMPILER FOLDER NAME OPTION..

@@ -12,6 +12,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -29,11 +30,13 @@ class VerusContractsSuiteTest(unittest.TestCase):
     def test_twenty_trials_and_files_exist(self):
         meta = json.loads((HERE / "trials.json").read_text(encoding="utf-8"))
         self.assertEqual(len(meta), 20)
+        self.assertCountEqual([m["id"] for m in meta], [p.name for p in runner.TRIALS_DIR.iterdir() if p.is_dir()])
         modules = {m["module"] for m in meta}
         self.assertEqual(modules, {"Option", "Result", "slice", "Vec"})
 
         for m in meta:
             tid = m["id"]
+            self.assertIn(m.get("expected_right"), ("proved", "refused"), tid)
             self.assertIn(m.get("fidelity"), {"standalone_wrapper", "modelled_standalone"}, f"bad fidelity in {tid}")
             self.assertTrue(m.get("fidelity_note"), f"missing fidelity_note in {tid}")
             for kind in ("right", "wrong"):
@@ -84,21 +87,106 @@ class VerusContractsSuiteTest(unittest.TestCase):
         self.assertIn("**142 of 156 (91.0%)**", readme)
         self.assertIn("| **Total** | **156** | **142** | **2** | **12** | **0** |", readme)
 
+    def run_trials(self, *ids, right, wrong="refused", goal="returns"):
+        # Exercise the command line and the JSON protocol with a portable stand-in.
+        with tempfile.TemporaryDirectory() as tmp:
+            compiler = pathlib.Path(tmp) / "compiler.py"
+            compiler.write_text(
+                "import json, pathlib, sys\n"
+                f"status = {right!r} if pathlib.Path.cwd().name == 'right' else {wrong!r}\n"
+                "failed = status != 'proved'\n"
+                "if failed:\n"
+                f"    print(json.dumps(dict(version=1, reason='goal', name={goal!r}, status=status)))\n"
+                "code = 101 if failed else 0\n"
+                "print(json.dumps(dict(version=1, reason='prove-finished', verdict='refused' if failed else 'proved',\n"
+                "                      exit_status=code, errors=0, goals=int(failed))))\n"
+                "sys.exit(code)\n",
+                encoding="utf-8",
+            )
+            out = pathlib.Path(tmp) / "out.json"
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = runner.main(["--compiler", str(compiler), "--out", str(out), "--only", *ids])
+            return rc, json.loads(out.read_text(encoding="utf-8")), err.getvalue()
+
+    def test_matching_verdicts_and_same_goal_on_t19(self):
+        rc, data, err = self.run_trials("t01_array_index", right="proved")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(data["summary"]["bugs_caught"], 1)
+        rc, data, err = self.run_trials("t19_result_ok", right="refused", goal="returns-clause-drops_err")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(data["summary"]["bugs_caught"], 0)
+        self.assertEqual(data["summary"]["unexpected_right"], 0)
+
+    def test_unexpected_right_in_either_direction(self):
+        for tid, expected, actual in [
+            ("t01_array_index", "proved", "refused"),
+            ("t19_result_ok", "refused", "proved"),
+        ]:
+            with self.subTest(tid=tid):
+                rc, data, err = self.run_trials(tid, right=actual)
+                self.assertEqual(rc, 1)
+                self.assertIn(f"{tid}/right: expected {expected}, got {actual}", err)
+                self.assertEqual(data["trials"][0]["expected_right"], expected)
+                self.assertEqual(data["summary"]["unexpected_right"], 1)
+                self.assertEqual(data["summary"]["errors"], 0)
+
+    def test_all_refused_fails(self):
+        rc, data, _ = self.run_trials(right="refused")
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["summary"]["unexpected_right"], 16)
+        self.assertEqual(data["summary"]["bugs_caught"], 0)
+
+    def test_unrelated_refusal_does_not_catch_a_bug(self):
+        rc, data, _ = self.run_trials("t01_array_index", right="proved", goal="deref-ends")
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["summary"]["bugs_caught"], 0)
+        self.assertEqual(data["summary"]["unexpected_right"], 0)
+
+    def test_wrong_must_be_refused_even_if_right_refused(self):
+        rc, data, err = self.run_trials("t19_result_ok", right="refused", wrong="proved")
+        self.assertEqual(rc, 1)
+        self.assertIn("t19_result_ok/wrong: expected refused, got proved", err)
+        self.assertEqual(data["summary"]["wrong_proved"], 1)
+
+    def test_timeout_is_an_error_even_when_refusal_expected(self):
+        rc, data, err = self.run_trials("t19_result_ok", right="timed_out")
+        self.assertEqual(rc, 1)
+        self.assertIn("timed_out", err)
+        self.assertEqual(data["summary"]["errors"], 1)
+        self.assertEqual(data["summary"]["unexpected_right"], 0)
+        self.assertEqual(data["summary"]["refused"], 0)
+
+    def test_invalid_or_missing_expectation_stops_before_proving(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(runner, "HERE", pathlib.Path(tmp)):
+            for fields in ({}, {"expected_right": "error"}):
+                meta = [{"id": "t01_array_index", **fields}]
+                (runner.HERE / "trials.json").write_text(json.dumps(meta), encoding="utf-8")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), mock.patch.object(runner, "prove_package") as prove:
+                    self.assertEqual(runner.main(["--compiler", "unused"]), 2)
+                prove.assert_not_called()
+                self.assertIn("t01_array_index: expected_right", err.getvalue())
+
     def test_summarize_counts(self):
         sample = [
             {
+                "expected_right": "proved",
                 "right": {"status": "proved", "goals": [], "errors": []},
                 "wrong": {"status": "refused", "goals": ["returns"], "errors": []},
             },
             {
+                "expected_right": "refused",
                 "right": {"status": "refused", "goals": ["deref-ends"], "errors": []},
                 "wrong": {"status": "refused", "goals": ["deref-ends", "returns"], "errors": []},
             },
             {
+                "expected_right": "proved",
                 "right": {"status": "proved", "goals": [], "errors": []},
                 "wrong": {"status": "proved", "goals": [], "errors": []},
             },
             {
+                "expected_right": "proved",
                 "right": {"status": "error", "goals": [], "errors": ["missing prove-finished JSON event"]},
                 "wrong": {"status": "error", "goals": [], "errors": ["missing prove-finished JSON event"]},
             },
@@ -106,7 +194,7 @@ class VerusContractsSuiteTest(unittest.TestCase):
         s = runner.summarize(sample)
         self.assertEqual(
             s,
-            {"total": 4, "proved": 2, "refused": 1, "errors": 1, "bugs_caught": 1, "wrong_proved": 1},
+            {"total": 4, "proved": 2, "refused": 1, "errors": 1, "bugs_caught": 1, "wrong_proved": 1, "unexpected_right": 0},
         )
 
     def test_failing_compiler_fails_and_catches_no_mutation(self):
@@ -121,7 +209,7 @@ class VerusContractsSuiteTest(unittest.TestCase):
             )
             out_path = tmp_path / "out.json"
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
                 rc = runner.main(
                     [
                         "--compiler",
@@ -140,7 +228,7 @@ class VerusContractsSuiteTest(unittest.TestCase):
             data = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(
                 data["summary"],
-                {"total": 1, "proved": 0, "refused": 0, "errors": 1, "bugs_caught": 0, "wrong_proved": 0},
+                {"total": 1, "proved": 0, "refused": 0, "errors": 1, "bugs_caught": 0, "wrong_proved": 0, "unexpected_right": 0},
             )
             row = data["trials"][0]
             self.assertEqual(row["right"]["status"], "error")
@@ -155,7 +243,7 @@ class VerusContractsSuiteTest(unittest.TestCase):
             stub.write_text("import sys\nsys.exit(0)\n", encoding="utf-8", newline="\n")
             out_path = tmp_path / "out.json"
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
                 rc = runner.main(
                     [
                         "--compiler",
@@ -407,18 +495,22 @@ class VerusContractsSuiteTest(unittest.TestCase):
     def test_summarize_requires_contract_clause_goal(self):
         rows = [
             {
+                "expected_right": "proved",
                 "right": {"status": "proved", "goals": [], "errors": []},
                 "wrong": {"status": "refused", "goals": ["unrelated-ends"], "errors": []},
             },
             {
+                "expected_right": "proved",
                 "right": {"status": "proved", "goals": [], "errors": []},
                 "wrong": {"status": "refused", "goals": ["returns"], "errors": []},
             },
             {
+                "expected_right": "proved",
                 "right": {"status": "proved", "goals": [], "errors": []},
                 "wrong": {"status": "refused", "goals": ["returns-then-is_in_order"], "errors": []},
             },
             {
+                "expected_right": "proved",
                 "right": {"status": "proved", "goals": [], "errors": []},
                 "wrong": {"status": "refused", "goals": ["returns-   "], "errors": []},
             },
@@ -426,7 +518,7 @@ class VerusContractsSuiteTest(unittest.TestCase):
         s = runner.summarize(rows)
         self.assertEqual(
             s,
-            {"total": 4, "proved": 4, "refused": 0, "errors": 0, "bugs_caught": 2, "wrong_proved": 0},
+            {"total": 4, "proved": 4, "refused": 0, "errors": 0, "bugs_caught": 2, "wrong_proved": 0, "unexpected_right": 0},
         )
 
     def test_relative_compiler_paths_resolve_before_cwd(self):
@@ -448,7 +540,7 @@ class VerusContractsSuiteTest(unittest.TestCase):
                 for rel, expected_rc in (("./stub_dir", 1), ("./stub.py", 0)):
                     out_path = tmp_path / f"out_{expected_rc}.json"
                     buf = io.StringIO()
-                    with contextlib.redirect_stdout(buf):
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
                         rc = runner.main(
                             [
                                 "--compiler",
@@ -492,14 +584,14 @@ class VerusContractsSuiteTest(unittest.TestCase):
                 os.chdir(empty_cwd)
                 os.environ["PATH"] = f"{bin_dir}{os.pathsep}{orig_path}"
                 self.assertEqual(runner._compiler_command("cargo-rattle"), ["cargo-rattle"])
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
                     rc = runner.main(
                         [
                             "--compiler",
                             "./cargo-rattle",
                             "--only",
-                            "t01_array_index",
+                            "t19_result_ok",
                             "--workers",
                             "1",
                             "--jobs",
@@ -514,6 +606,9 @@ class VerusContractsSuiteTest(unittest.TestCase):
 
             self.assertNotEqual(rc, 0)
             data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertIn("t19_result_ok/right: error:", err.getvalue())
+            self.assertEqual(data["summary"]["errors"], 1)
+            self.assertEqual(data["summary"]["unexpected_right"], 0)
             row = data["trials"][0]
             self.assertEqual(row["right"]["status"], "error")
             self.assertEqual(row["right"]["returncode"], -1)

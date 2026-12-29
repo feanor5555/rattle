@@ -192,14 +192,15 @@ class Keeping(CacheBase):
         status, err = self.again(pkg)
         self.assertEqual(self.exec.restored(), [False, False, False])
 
-    @unittest.skipIf(os.name == "nt", "the cache and the lock of a proof are POSIX files; `prove` refuses on Windows")
     def test_clean_removes_it_but_clean_release_does_not(self):
+        os.environ[cargo_rattle.RECORD_HOME_ENV] = str(self.tmp / "records")  # one place, whatever system `clean` runs on
+        self.store = self.tmp / "records" / cargo_rattle.PROVE_CACHE_LEAF
         pkg = self.program()
         self.again(pkg)
         self.assertTrue(self.entries())
-        self.run_in(pkg, "clean", "--release")
+        self.clean(pkg, "--release")
         self.assertTrue(self.entries())
-        self.run_in(pkg, "clean")
+        self.clean(pkg)
         self.assertEqual(self.entries(), [])
 
     def test_another_project_does_not_see_it(self):
