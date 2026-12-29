@@ -9,10 +9,10 @@ process that runs one program, and the Linux model leaves `fork`, `vfork`, `exec
 out on purpose (`left_out` in `rattle/logic/linux/calls/src/Calls.antt`). This RFC proposes what a proved program may
 claim about a process that it starts and what it cannot. The child has two phases. From `fork` until a successful
 `execve` it runs the same checked code as the parent, as a copy with one thread, so everything in between is part of the
-proof: the arguments, the environment, the directory and the three streams are exactly what the parent asked for, and a
-failure before `execve` comes back through the pipe the parent holds. After `execve` succeeds the child is arbitrary:
-the proof claims only the facts the loaded program's image carries (the `NextProgram` the model computes) and the exit
-status `wait4` reports. It may claim nothing about what the arbitrary program does.
+proof: the `execve` call carries exactly the arguments, the environment, the directory and the three streams the parent
+asked for, and a failure before `execve` comes back through the pipe the parent holds. After `execve` succeeds the child
+is arbitrary: the proof claims only the facts the loaded program's image carries (the `NextProgram` the model computes)
+and the exit status `wait4` reports. It may claim nothing about what the arbitrary program does.
 
 # Motivation
 
@@ -54,13 +54,17 @@ fn main() -> u8 {
 With the design here, a proved build of this program can claim:
 
 - on `Ok(status)`: Linux created a child process of this one, and the child ran the checked program's own `run_child`
-  as a copy with one thread from `fork` on. In it `execve` succeeded on a file whose bytes are the image loaded
-  (`NextProgram.file`), with `NextProgram.args` and `NextProgram.env` equal to the lists the builder produced from the
-  program name, arguments, environment changes and clear flag, its working directory the one asked for, and its three
-  standard streams the configured ones (parent's, `/dev/null`, or the pipe the parent holds); no descriptor that the
-  parent had open was still open in the child except those streams (`run_child` marks all others close-on-exec before
-  `execve`); and `status` is what `wait4` returned for that child: it exited with a code, 0 or not, or a signal ended
-  it. `success()` is true only when it exited with 0;
+  as a copy with one thread from `fork` on. In it `execve` was called with the argument list and the environment the
+  builder produced from the program name, arguments, environment changes and clear flag, and it succeeded on a file
+  whose bytes are the image loaded (`NextProgram.file`). The loaded `NextProgram.args` and `NextProgram.env` are the
+  model's reading of that call (see `Execve/Call.antt`): equal to the builder's lists, except that a `#!` file is
+  loaded with its interpreter and the script's name before the script's own arguments. The working directory is the one
+  asked for, and the three standard streams are the configured ones (parent's, `/dev/null`, or the pipe the parent
+  holds); no other descriptor that the parent had open is open in the child, once `close_range` succeeds or every
+  descriptor the parent held at 4096 or above was already close-on-exec (the fallback in `spawn.rt` marks only 3
+  through 4095 and ignores each `fcntl` error, so an implementation change is what lets the claim drop that proviso);
+  and `status` is what `wait4` returned for that child: it exited with a code, 0 or not, or a signal ended it.
+  `success()` is true only when it exited with 0;
 - on `Err(error)`: the call failed before a child was left behind, or the child failed before a successful `execve` and
   wrote the error number through the pipe `run_child` writes it to, and was reaped first. `error` is the error that
   Linux gave, for example `NotFound` for a path that does not exist, or `InvalidInput` for an argument with a zero byte,
@@ -144,17 +148,23 @@ fact.
 
 In words, for `Command::status(&mut self) -> io::Result<ExitStatus>`:
 
-- `Ok(status)`: a child of the caller exists (or existed and was collected by this call) that was created by `fork` from
-  this process; in it `execve` succeeded on a file whose bytes are the image loaded (`NextProgram.file`), with
-  `NextProgram.args` and `NextProgram.env` equal to the lists the builder produced from the program name, arguments,
-  environment changes and clear flag; its standard streams are the configured ones (parent's, `/dev/null`, or the pipe
-  the parent holds); `NextProgram.descriptors` is exactly the three streams (the implementation closes all others on
-  `execve`). The `ExitStatus` is `exited y` or `killed s` with the word `wait4` returned in the status buffer. A
-  stopped or continued event is not reported, because the call passes no `WUNTRACED` or `WCONTINUED`.
+- `Ok(status)`: a child of the caller exists (or existed and was collected by this call) that was created by `fork`
+  from this process; in it `execve` was called with the argument list and the environment the builder produced, and it
+  succeeded on a file whose bytes are the image loaded (`NextProgram.file`); `NextProgram.args` and `NextProgram.env`
+  are the model's reading of that call, equal to the builder's lists except that a `#!` file loads with its interpreter
+  and the script's name before the script's own arguments (`Execve/Call.antt`); the working directory is the one asked
+  for; the standard streams are the configured ones (parent's, `/dev/null`, or the pipe the parent holds), and
+  `NextProgram.descriptors` is exactly the three streams once `close_range` succeeds or every descriptor of the parent
+  at 4096 or above was already close-on-exec (the `spawn.rt` fallback marks only 3 through 4095). The `ExitStatus` is
+  `exited y` or `killed s` with the word `wait4` returned in the status buffer. A stopped or continued event is not
+  reported, because the call passes no `WUNTRACED` or `WCONTINUED`.
 - `Err(error)`: either `Command::check` refused the builder (a zero byte in the program, argument, environment value or
-  directory, or a missing program argument) before any system call, or `fork` failed and no child was made, or the
-  child failed between `fork` and `execve` (described by the pipe the implementation uses), in which case the child
-  was waited for and reaped. No child is left running by a failed `status`.
+  directory, or a missing program argument) before any system call; or the setup before `fork` failed, for example
+  `pipe2` for the error pipe; or `fork` failed and no child was made; or the child failed between `fork` and `execve`
+  (described by the pipe the implementation uses), in which case the child was waited for and reaped. A `wait4` of this
+  call can also answer `ECHILD`, when the child was already collected elsewhere — a wait answers for the whole process,
+  and the implementation reaps its own child, so this is the report of a lost race, not of a child that ran on. No
+  child is left running by a failed `status`: the errors before `fork` make none, and a failed child is reaped.
 - Partial: if the child does not end, `status` waits and does not return.
 
 `spawn` and `output` get contracts in the same style in a later step: `spawn` returns on `Ok` the same child facts and
@@ -180,7 +190,9 @@ one call path.
    `rattle/docs/THREAT_MODEL.md` asks of every foreign call.
 4. `std::process`: move `spawn.rt` and `launch.rt` out of the `unproved` module list when `status` is proved, or add a
    proved twin beside the unproved one while the rest of the API stays unproved. Their contracts say the facts above and
-   nothing more.
+   nothing more. One implementation change is asked for: the descriptor cleanup in `run_child` should mark every
+   descriptor of the parent close-on-exec, not 3 through 4095, so that the contract holds without the proviso; until
+   then the contract carries it.
 5. Tests: a small proved program that calls `Command::status` on a program that exits 0 and one that exits 7, checking
    the status; a program whose contract is false (for example claims `success()` is true for `/bin/false`) must be
    refused; a test that a child writing to a pipe is observed by the parent; `rattle/docs/THREAT_MODEL.md` and
@@ -195,8 +207,9 @@ change cannot make a false proof pass only if:
   permitted world transition, and the status values `wait4` may return are exactly those Linux may return for that
   child;
 - the child's steps between `fork` and a successful `execve` are related to the checked MIR program, as a copy with one
-  thread: no row assumes the child runs arbitrary code there, and no row assumes it runs proved code either — the phase
-  ends where the code stops being the checked program's;
+  thread: up to a successful `execve` its steps are those of the checked program, with that program's contracts, and no
+  row assumes anything more of them — neither that it is arbitrary code, nor any promise beyond its own; the phase ends
+  where the code stops being the checked program's;
 - after a successful `execve` no step of the parent's execution assumes the child runs proved code, terminates, or keeps
   any promise. A contract that only mentions the parent's memory, its descriptors, and the `ExitStatus` value keeps its
   meaning under any child behavior, with the ptrace assumption named above;
@@ -240,8 +253,8 @@ with proofs and tests; no change is made to the AnTT kernel or to the compiler's
 
 # Unresolved questions
 
-Settled in the discussion of the first draft (AlxcBTW, 2026-12-29); they are this draft's decisions, and the discussion
-that accepts the RFC may revisit them:
+Proposed answers from the discussion of the first draft (AlxcBTW, 2026-12-29, and this draft). They stay open questions
+until the discussion that accepts the RFC settles them:
 
 1. Arbitrary programs from the start, not the composition of two Rattle proofs: `Command::new("/bin/sh")` is the common
    case. Composition stays a later RFC.
@@ -267,3 +280,8 @@ that accepts the RFC may revisit them:
   a signal ended it, and `success()` is true only for an exit with 0; the question whether a child a signal ends before
   `execve` can be told from one that ran it is added as open question 6; the settled questions are marked as this
   draft's decisions, open to the discussion that accepts the RFC.
+- 2026-12-29: fourth draft, after coderabbit's other notes and AlxcBTW's second read: the loaded lists are what the
+  model computes from the builder's `execve` call, with the `#!` interpreter named; the descriptor claim carries the
+  `close_range` fallback proviso and asks for the small implementation change that removes it; the `Err` list covers
+  setup before `fork` and a `wait4` answering `ECHILD`; the soundness bullet says what the covered phase of the child
+  is, not only what no row assumes; the answers above are called proposed, not settled.
