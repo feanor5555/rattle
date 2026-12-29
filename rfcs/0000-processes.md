@@ -53,18 +53,24 @@ fn main() -> u8 {
 
 With the design here, a proved build of this program can claim:
 
-- on `Ok(status)`: Linux created a child process of this one, and the child ran the checked program's own `run_child`
-  as a copy with one thread from `fork` on. In it `execve` was called with the argument list and the environment the
-  builder produced from the program name, arguments, environment changes and clear flag, and it succeeded on a file
-  whose bytes are the image loaded (`NextProgram.file`). The loaded `NextProgram.args` and `NextProgram.env` are the
-  model's reading of that call (see `Execve/Call.antt`): equal to the builder's lists, except that a `#!` file is
-  loaded with its interpreter and the script's name before the script's own arguments. The working directory is the one
-  asked for, and the three standard streams are the configured ones (parent's, `/dev/null`, or the pipe the parent
-  holds); no other descriptor that the parent had open is open in the child, once `close_range` succeeds or every
-  descriptor the parent held at 4096 or above was already close-on-exec (the fallback in `spawn.rt` marks only 3
-  through 4095 and ignores each `fcntl` error, so an implementation change is what lets the claim drop that proviso);
-  and `status` is what `wait4` returned for that child: it exited with a code, 0 or not, or a signal ended it.
-  `success()` is true only when it exited with 0;
+- on `Ok(status)` where `status` says **exited with code y**: the full claim. Linux created a child process of this
+  one, and from `fork` on the child ran the checked program's own `run_child` as a copy with one thread. In it `execve`
+  was called with the argument list and the environment the builder produced from the program name, arguments,
+  environment changes and clear flag, and it succeeded on a file whose bytes are the image loaded
+  (`NextProgram.file`). The loaded `NextProgram.args` and `NextProgram.env` are the model's reading of that call (see
+  `Execve/Call.antt`): equal to the builder's lists, except that a `#!` file is loaded with its interpreter and the
+  script's name before the script's own arguments. The working directory is the one asked for, and the three standard
+  streams are the configured ones (parent's, `/dev/null`, or the pipe the parent holds); no other descriptor that the
+  parent had open is open in the child, once `close_range` succeeds or every descriptor the parent held at 4096 or
+  above was already close-on-exec (the fallback in `spawn.rt` marks only 3 through 4095 and ignores each `fcntl`
+  error, so an implementation change is what lets the claim drop that proviso). The code `y` is what `wait4` returned,
+  and `success()` is true exactly when `y` is 0. That this `execve` really happened follows from the code alone: up to
+  a successful `execve` the child runs `run_child`, and that code ends with a code only after it has written an error
+  number through the pipe — so a child that exited with a code and left no number in the pipe ran `execve`;
+- on `Ok(status)` where `status` says **ended by signal s**: the weaker claim, because `wait4` does not say when the
+  signal came: either the program ran and the signal ended it, or the signal came before `execve` while the child was
+  still in the checked `run_child`, before it wrote a number. No observation of this call tells the two apart (open
+  question 6 holds the proposed answer and why a marker written before `execve` would not close the gap);
 - on `Err(error)`: the call failed before a child was left behind, or the child failed before a successful `execve` and
   wrote the error number through the pipe `run_child` writes it to, and was reaped first. `error` is the error that
   Linux gave, for example `NotFound` for a path that does not exist, or `InvalidInput` for an argument with a zero byte,
@@ -148,16 +154,22 @@ fact.
 
 In words, for `Command::status(&mut self) -> io::Result<ExitStatus>`:
 
-- `Ok(status)`: a child of the caller exists (or existed and was collected by this call) that was created by `fork`
-  from this process; in it `execve` was called with the argument list and the environment the builder produced, and it
-  succeeded on a file whose bytes are the image loaded (`NextProgram.file`); `NextProgram.args` and `NextProgram.env`
-  are the model's reading of that call, equal to the builder's lists except that a `#!` file loads with its interpreter
-  and the script's name before the script's own arguments (`Execve/Call.antt`); the working directory is the one asked
-  for; the standard streams are the configured ones (parent's, `/dev/null`, or the pipe the parent holds), and
-  `NextProgram.descriptors` is exactly the three streams once `close_range` succeeds or every descriptor of the parent
-  at 4096 or above was already close-on-exec (the `spawn.rt` fallback marks only 3 through 4095). The `ExitStatus` is
-  `exited y` or `killed s` with the word `wait4` returned in the status buffer. A stopped or continued event is not
-  reported, because the call passes no `WUNTRACED` or `WCONTINUED`.
+- `Ok(status)` with `status` = `exited y`: a child of the caller exists (or existed and was collected by this call)
+  that was created by `fork` from this process; in it `execve` was called with the argument list and the environment
+  the builder produced, and it succeeded on a file whose bytes are the image loaded (`NextProgram.file`);
+  `NextProgram.args` and `NextProgram.env` are the model's reading of that call, equal to the builder's lists except
+  that a `#!` file loads with its interpreter and the script's name before the script's own arguments
+  (`Execve/Call.antt`); the working directory is the one asked for; the standard streams are the configured ones
+  (parent's, `/dev/null`, or the pipe the parent holds), and `NextProgram.descriptors` is exactly the three streams
+  once `close_range` succeeds or every descriptor of the parent at 4096 or above was already close-on-exec (the
+  `spawn.rt` fallback marks only 3 through 4095). `y` is the code in the word `wait4` returned in the status buffer,
+  and the pipe carried no error number. The success of this `execve` follows from those two facts alone: the covered
+  `run_child` gives a child an exit code only after it wrote an error number, so an exit code and no number means the
+  child got past `execve`. This needs the change to `fail` named in "Changes in `std` and the model";
+- `Ok(status)` with `status` = `killed s`: either the facts of the bullet above (the program ran and the signal ended
+  it), or the signal came to the child in its `run_child` steps before `execve`, before it wrote a number. No
+  observation of this call tells the two apart, so the claim keeps the "or";
+- A stopped or continued event is not reported, because the call passes no `WUNTRACED` or `WCONTINUED`.
 - `Err(error)`: either `Command::check` refused the builder (a zero byte in the program, argument, environment value or
   directory, or a missing program argument) before any system call; or the setup before `fork` failed, for example
   `pipe2` for the error pipe; or `fork` failed and no child was made; or the child failed between `fork` and `execve`
@@ -190,9 +202,13 @@ one call path.
    `rattle/docs/THREAT_MODEL.md` asks of every foreign call.
 4. `std::process`: move `spawn.rt` and `launch.rt` out of the `unproved` module list when `status` is proved, or add a
    proved twin beside the unproved one while the rest of the API stays unproved. Their contracts say the facts above and
-   nothing more. One implementation change is asked for: the descriptor cleanup in `run_child` should mark every
+   nothing more. Two implementation changes are asked for. The descriptor cleanup in `run_child` should mark every
    descriptor of the parent close-on-exec, not 3 through 4095, so that the contract holds without the proviso; until
-   then the contract carries it.
+   then the contract carries it. And `fail` in `spawn.rt` ends the child with `exit_group_at_once(127)` whatever the
+   write of the error number answered; when the write did not go through it should end itself with a signal instead:
+   an exit code is what carries the proof that `execve` succeeded, so a child that exits with 127 and no number in the
+   pipe would make the `exited` claim false — with a signal it falls into the `killed` case, which already carries the
+   "or".
 5. Tests: a small proved program that calls `Command::status` on a program that exits 0 and one that exits 7, checking
    the status; a program whose contract is false (for example claims `success()` is true for `/bin/false`) must be
    refused; a test that a child writing to a pipe is observed by the parent; `rattle/docs/THREAT_MODEL.md` and
@@ -263,11 +279,15 @@ until the discussion that accepts the RFC settles them:
 4. Where the new model rows' oracle tests live — the existing `x86-user` test lists or a new process test folder — is
    still open, and the implementer's call once the rows exist.
 5. `spawn` and `output` come after `status` is done and the process family is shown to hold.
-6. (Added in the third draft.) A child a signal ends in the steps before `execve` writes no error number, and `wait4`
-   does not say when the signal came: the pipe's end without a number cannot tell that child from one that ran
-   `execve`, so the `Ok` claim of a successful `execve` is not established by it alone. Whether the claim weakens to
-   what the pipe and `wait4` establish, or the implementation gains a marker written before `execve`, is for this
-   discussion.
+6. (Third draft added this question; the answer below is AlxcBTW's proposal, in the discussion after the fourth
+   draft.) Let the claim depend on the status, and the question shrinks. `Ok(exited y)` keeps the full claim,
+   `success()` with it — that is what nearly every caller asks for — because the covered `run_child` gives a child an
+   exit code only after it wrote the error number (airtight with the change to `fail` named in "Changes in `std` and
+   the model"), so an exit code and a pipe without a number means `execve` succeeded. Only `Ok(killed s)` keeps an
+   "or": the program ran and the signal ended it, or the signal came before `execve`. A marker written before `execve`
+   would not close the gap — the signal can come between the marker and the call — so this third way is neither of
+   the two options the question first offered. It stands as proposed until the discussion that accepts the RFC
+   decides.
 
 # Revisions
 
@@ -285,3 +305,8 @@ until the discussion that accepts the RFC settles them:
   `close_range` fallback proviso and asks for the small implementation change that removes it; the `Err` list covers
   setup before `fork` and a `wait4` answering `ECHILD`; the soundness bullet says what the covered phase of the child
   is, not only what no row assumes; the answers above are called proposed, not settled.
+- 2026-12-30: fifth draft, after AlxcBTW's answer to open question 6: `Ok` splits by the status — `exited y` keeps
+  the full claim, because the covered `run_child` gives an exit code only after writing the error number, and
+  `success()` with it; only `killed s` carries the "or" (the signal ended the program, or came before `execve`); the
+  second implementation change, that `fail` ends with a signal when the write did not go through, is named beside the
+  descriptor one.
