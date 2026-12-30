@@ -69,13 +69,18 @@ With the design here, a proved build of this program can claim:
   number through the pipe — so a child that exited with a code and left no number in the pipe ran `execve`;
 - on `Ok(status)` where `status` says **ended by signal s**: the weaker claim, because `wait4` does not say when the
   signal came: either the program ran and the signal ended it, or the signal came before `execve` while the child was
-  still in the checked `run_child`, before it wrote a number. No observation of this call tells the two apart (open
-  question 6 holds the proposed answer and why a marker written before `execve` would not close the gap);
+  still in the checked `run_child`, before it wrote a number, or `execve` itself failed after it had let go of the old
+  program and Linux ended the child with `SIGSEGV` before the new program ever ran. No observation of this call tells
+  the cases apart (open question 6 holds the proposed answer and why a marker written before `execve` would not close
+  the gap);
 - on `Err(error)`: the call failed before a child was left behind, or the child failed before a successful `execve` and
   wrote the error number through the pipe `run_child` writes it to, and was reaped first. `error` is the error that
   Linux gave, for example `NotFound` for a path that does not exist, or `InvalidInput` for an argument with a zero byte,
   which `Command::check` refuses before `fork`. Because the steps between `fork` and `execve` are the checked program's
-  own, the contract can say that the error it reports is the one the child met, and not some other failure.
+  own, the contract can say that the error it reports is the one the child met, and not some other failure. An `Err` is
+  not a proof that the program did not run: when this process ignores `SIGCHLD` or sets `SA_NOCLDWAIT` — a disposition
+  a program takes over from whoever starts it — every `wait4` answers `ECHILD`, the child ran to its end and its code
+  is lost.
 
 What it cannot claim:
 
@@ -167,16 +172,23 @@ In words, for `Command::status(&mut self) -> io::Result<ExitStatus>`:
   `run_child` gives a child an exit code only after it wrote an error number, so an exit code and no number means the
   child got past `execve`. This needs the change to `fail` named in "Changes in `std` and the model";
 - `Ok(status)` with `status` = `killed s`: either the facts of the bullet above (the program ran and the signal ended
-  it), or the signal came to the child in its `run_child` steps before `execve`, before it wrote a number. No
-  observation of this call tells the two apart, so the claim keeps the "or";
+  it), or the signal came to the child in its `run_child` steps before `execve`, before it wrote a number, or `execve`
+  itself failed after it had let go of the old program — Linux then ends the child with `SIGSEGV` and the program never
+  ran (`fails` in `Execve/Call.antt`). No observation of this call tells the cases apart, so the claim keeps the "or";
 - A stopped or continued event is not reported, because the call passes no `WUNTRACED` or `WCONTINUED`.
 - `Err(error)`: either `Command::check` refused the builder (a zero byte in the program, argument, environment value or
   directory, or a missing program argument) before any system call; or the setup before `fork` failed, for example
   `pipe2` for the error pipe; or `fork` failed and no child was made; or the child failed between `fork` and `execve`
   (described by the pipe the implementation uses), in which case the child was waited for and reaped. A `wait4` of this
-  call can also answer `ECHILD`, when the child was already collected elsewhere — a wait answers for the whole process,
-  and the implementation reaps its own child, so this is the report of a lost race, not of a child that ran on. No
-  child is left running by a failed `status`: the errors before `fork` make none, and a failed child is reaped.
+  call can also answer `ECHILD`: the child was already collected elsewhere — a wait answers for the whole process and
+  the implementation reaps its own child, so that one is the report of a lost race — or this process ignores `SIGCHLD`
+  or sets `SA_NOCLDWAIT`, a disposition a program takes over from whoever starts it, and then every `wait4` answers
+  `ECHILD` and the kernel takes the child the moment it ends (the model holds both halves: `Sigaction-initial` in
+  `State.antt` starts a program with an ignored signal, and `forgetIfDeclined` in `Children.antt` forgets the child on
+  `SIG_IGN` or `SA_NOCLDWAIT`). Neither case leaves a child running — a `wait4` answers only once the child has ended —
+  but on the second the program ran to its end and its status is lost, so `Err` cannot be read as "the program did not
+  run": a caller that retries on `Err` could run it twice. No child is left running by a failed `status`: the errors
+  before `fork` make none, and a child that ends is either reaped or, with `SIGCHLD` ignored, taken by the kernel.
 - Partial: if the child does not end, `status` waits and does not return.
 
 `spawn` and `output` get contracts in the same style in a later step: `spawn` returns on `Ok` the same child facts and
@@ -284,10 +296,12 @@ until the discussion that accepts the RFC settles them:
    `success()` with it — that is what nearly every caller asks for — because the covered `run_child` gives a child an
    exit code only after it wrote the error number (airtight with the change to `fail` named in "Changes in `std` and
    the model"), so an exit code and a pipe without a number means `execve` succeeded. Only `Ok(killed s)` keeps an
-   "or": the program ran and the signal ended it, or the signal came before `execve`. A marker written before `execve`
-   would not close the gap — the signal can come between the marker and the call — so this third way is neither of
-   the two options the question first offered. It stands as proposed until the discussion that accepts the RFC
-   decides.
+   "or": the program ran and the signal ended it, or the signal came before `execve`, or — saadfikri measured on
+   30 December, and the model has as `fails` in `Execve/Call.antt` — `execve` failed so late that it cannot report any
+   more and Linux ends the child with `SIGSEGV`, so the program never ran. The "or" is therefore wider than the
+   question first held: a killed status cannot even say whether the program ran. A marker written before `execve`
+   would not close the gap — the signal can come between the marker and the call — so this way is neither of the two
+   options the question first offered. It stands as proposed until the discussion that accepts the RFC decides.
 
 # Revisions
 
@@ -310,3 +324,8 @@ until the discussion that accepts the RFC settles them:
   `success()` with it; only `killed s` carries the "or" (the signal ended the program, or came before `execve`); the
   second implementation change, that `fail` ends with a signal when the write did not go through, is named beside the
   descriptor one.
+- 2026-12-30: sixth draft, after saadfikri's review and measurements: `ECHILD` is not only a lost race — a process
+  that ignores `SIGCHLD` or sets `SA_NOCLDWAIT` gets it from every `wait4`, the child ran to its end and its code is
+  lost, so `Err` is not a proof that the program did not run (the model has both halves, `Sigaction-initial` and
+  `forgetIfDeclined`); and `killed s` gains its third case, a late `execve` failure that Linux ends with `SIGSEGV`
+  (`fails`), which the program never ran. The guide, the contract and open question 6 carry both.
