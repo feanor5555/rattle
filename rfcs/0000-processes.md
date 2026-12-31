@@ -133,7 +133,13 @@ The theorem is extended to a process family with two phases:
   The calls it makes in between are model rows, not `left_out`: `fork`, `execve`, `rt_sigaction`, `rt_sigprocmask` (the
   two that `std` makes, plus the rows the compiler already has), `dup2`/`fcntl` with `F_SETFD`, `chdir`, `close_range`,
   `write`, `exit_group` and `read`, each with the contract of the shape `spawn.rt` passes. A `fork` is one atomic step:
-  the model takes the snapshot as one transition and demands nothing about the other threads of the parent.
+  one child becomes visible, with the calling thread alone and the state `Fork.antt` permits, and the model demands
+  nothing about the other threads of the parent. They may keep running while the copy is made: `askClone` records the
+  descriptor table, `cloneProcess` takes the signal actions and `forkCopy` admits the child (`Fork.antt`), so the
+  descriptor copy and the memory copy are not one instant. Another thread can close a descriptor and set a flag in
+  private memory between them, and the child can have the descriptor and see the flag set; no single snapshot of the
+  parent has that pair. The model tests keep that case, as an interleaving to account for, not a timing result from a
+  machine.
 - After a successful `execve` the child's state is the `NextProgram` that `Execve/Call.antt` computes from the file and
   the tables the parent passed, and its steps are not related to any MIR program. Each step is a world transition: the
   child may perform any action Linux permits, with the effects on shared kernel objects (pipes, open file descriptions
@@ -200,8 +206,9 @@ one call path.
 
 1. `x86-model`: add oracle tests for `fork`, `execve` and `wait4` rows in the existing x86-user test pattern
    (and `x86-oracle.yml` where hardware is needed), including error paths, `ECHILD`, stopped/continued flags that the
-   step chooses not to use, and a child that writes to an inherited pipe before exiting. `vfork` and `execveat` stay
-   out of scope.
+   step chooses not to use, a child that writes to an inherited pipe before exiting, and the interleaving where another
+   thread closes a descriptor and sets a flag in private memory between the descriptor copy and the memory copy, so the
+   child can have the descriptor and see the flag set. `vfork` and `execveat` stay out of scope.
 2. `rattle/logic/linux/calls/src/Calls.antt`: remove `fork`, `execve`, `wait4` from
    `left_out`, and add the rows `run_child` needs between `fork` and a successful `execve` — `rt_sigaction` (today in
    the runtime group), `rt_sigprocmask` (only the blocking form exists), `dup2`, `fcntl` with `F_SETFD`, `chdir`,
@@ -286,7 +293,8 @@ until the discussion that accepts the RFC settles them:
 
 1. Arbitrary programs from the start, not the composition of two Rattle proofs: `Command::new("/bin/sh")` is the common
    case. Composition stays a later RFC.
-2. The `fork` is one atomic step; no demand on the other threads of the parent.
+2. The `fork` is one atomic step: one child becomes visible, with the calling thread alone and the state `Fork.antt`
+   permits; no demand on the other threads of the parent, which may keep running while the copy is made.
 3. `wait4` alone in the first step; `waitid` after `status` is proved.
 4. Where the new model rows' oracle tests live — the existing `x86-user` test lists or a new process test folder — is
    still open, and the implementer's call once the rows exist.
@@ -329,3 +337,7 @@ until the discussion that accepts the RFC settles them:
   lost, so `Err` is not a proof that the program did not run (the model has both halves, `Sigaction-initial` and
   `forgetIfDeclined`); and `killed s` gains its third case, a late `execve` failure that Linux ends with `SIGSEGV`
   (`fails`), which the program never ran. The guide, the contract and open question 6 carry both.
+- 2026-12-31: seventh draft, after oxura's read of the model and AlxcBTW's answer: the fork step promises no one
+  instant at which the parent was copied — one child becomes visible, with the calling thread alone and the state
+  `Fork.antt` permits, and the other threads may keep running; oxura's interleaving (a descriptor closed and a flag
+  set between the two copies) is named, and the oracle tests keep it.
