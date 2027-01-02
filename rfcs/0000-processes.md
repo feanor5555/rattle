@@ -77,7 +77,11 @@ With the design here, a proved build of this program can claim:
   wrote the error number through the pipe `run_child` writes it to, and was reaped first. `error` is the error that
   Linux gave, for example `NotFound` for a path that does not exist, or `InvalidInput` for an argument with a zero byte,
   which `Command::check` refuses before `fork`. Because the steps between `fork` and `execve` are the checked program's
-  own, the contract can say that the error it reports is the one the child met, and not some other failure. An `Err` is
+  own, the contract can say that the error it reports is the one the child met, and not some other failure — but only
+  when the pipe carried a complete four-byte report. `read_failure` in `spawn.rt` also returns an error when the
+  parent's own `read` fails, or when the report is short, and it answers `EIO` for the short case; `start` returns that
+  error through the same arm as a number reported by `run_child`. There the pipe did not carry the child's number, the
+  program may have run, and the call concludes nothing about whether `execve` succeeded. An `Err` is
   not a proof that the program did not run: when this process ignores `SIGCHLD` or sets `SA_NOCLDWAIT` — a disposition
   a program takes over from whoever starts it — every `wait4` answers `ECHILD`, the child ran to its end and its code
   is lost.
@@ -131,10 +135,10 @@ The theorem is extended to a process family with two phases:
   `Fork.antt` already computes. From the `fork` until a successful `execve` in that child, its steps are related to the
   MIR program that was checked: the child is the same program as a copy with one thread, and `run_child` is covered code.
   The calls it makes in between are model rows, not `left_out`: `fork`, `execve`, `rt_sigaction`, `rt_sigprocmask` (the
-  two that `std` makes, plus the rows the compiler already has), `dup2`/`fcntl` with `F_SETFD`, `chdir`, `close_range`,
-  `write`, `exit_group` and `read`, each with the contract of the shape `spawn.rt` passes. A `fork` is one atomic step:
-  one child becomes visible, with the calling thread alone and the state `Fork.antt` permits, and the model demands
-  nothing about the other threads of the parent. They may keep running while the copy is made: `askClone` records the
+  two that `std` makes, plus the rows the compiler already has), `dup2`/`fcntl` with `F_SETFD`, `chdir`,
+  `close_range_cloexec`, `write`, `exit_group` and `read`, each with the contract of the shape `spawn.rt` passes. The `fork` step makes one
+  child visible, with the calling thread alone and the state `Fork.antt` permits, and the model demands nothing about
+  the other threads of the parent. They may keep running while the copy is made: `askClone` records the
   descriptor table, `cloneProcess` takes the signal actions and `forkCopy` admits the child (`Fork.antt`), so the
   descriptor copy and the memory copy are not one instant. Another thread can close a descriptor and set a flag in
   private memory between them, and the child can have the descriptor and see the flag set; no single snapshot of the
@@ -185,7 +189,10 @@ In words, for `Command::status(&mut self) -> io::Result<ExitStatus>`:
 - `Err(error)`: either `Command::check` refused the builder (a zero byte in the program, argument, environment value or
   directory, or a missing program argument) before any system call; or the setup before `fork` failed, for example
   `pipe2` for the error pipe; or `fork` failed and no child was made; or the child failed between `fork` and `execve`
-  (described by the pipe the implementation uses), in which case the child was waited for and reaped. A `wait4` of this
+  (described by the pipe the implementation uses), in which case the child was waited for and reaped; or the parent
+  could not read a complete report — its own `read` failed, or the report was short and the implementation answered
+  `EIO` — where the pipe did not carry the child's number, the program may have run, and the call concludes nothing
+  about whether `execve` succeeded. A `wait4` of this
   call can also answer `ECHILD`: the child was already collected elsewhere — a wait answers for the whole process and
   the implementation reaps its own child, so that one is the report of a lost race — or this process ignores `SIGCHLD`
   or sets `SA_NOCLDWAIT`, a disposition a program takes over from whoever starts it, and then every `wait4` answers
@@ -210,9 +217,12 @@ one call path.
    thread closes a descriptor and sets a flag in private memory between the descriptor copy and the memory copy, so the
    child can have the descriptor and see the flag set. `vfork` and `execveat` stay out of scope.
 2. `rattle/logic/linux/calls/src/Calls.antt`: remove `fork`, `execve`, `wait4` from
-   `left_out`, and add the rows `run_child` needs between `fork` and a successful `execve` — `rt_sigaction` (today in
-   the runtime group), `rt_sigprocmask` (only the blocking form exists), `dup2`, `fcntl` with `F_SETFD`, `chdir`,
-   `close_range`, `write`, `read`, `exit_group` — each with a contract matching the argument and buffer shapes that
+   `left_out`, which is what lets the refinement answer them from the model. The rows `run_child` needs between `fork`
+   and a successful `execve` are already there: `dup2`, `fcntl_setfd` (the `F_SETFD` form), `fcntl_dupfd_cloexec`,
+   `chdir`, `close_range_cloexec`, `write`, `read` and `exit_group`, each an `any_arguments` row, and
+   `rt_sigprocmask_block` for the blocking form `std` uses. What is missing is `rt_sigaction`, still in the runtime
+   `left_out` group ("the runtime or Linux makes these"), which must become a row the child may make; and the
+   refinement (item 3) must relate the child's checked calls to these rows with the argument and buffer shapes
    `spawn.rt` passes. `Sysno.fork`, `Sysno.execve`, `Sysno.wait4` already exist in `Sysno`; no new number is invented.
 3. Refinement (`rattle/compiler/backend/refinement/linux/`): extend the executable theorem from one process to a
    process family with the two phases above, so that a proved program's calls to these syscalls go through the model
@@ -230,7 +240,12 @@ one call path.
    "or".
 5. Tests: a small proved program that calls `Command::status` on a program that exits 0 and one that exits 7, checking
    the status; a program whose contract is false (for example claims `success()` is true for `/bin/false`) must be
-   refused; a test that a child writing to a pipe is observed by the parent; `rattle/docs/THREAT_MODEL.md` and
+   refused; a test that a child writing to a pipe is observed by the parent; and a pair at the boundary `fail` uses,
+   which oxura measured on Preview 4 — a tiny fixture executable that exits 127 gives `exited 127`, while a missing path
+   gives `Err`, and neither is covered by the exits 0 and 7 cases: keep the positive `exited 127` case when the
+   error-pipe write changes, and check the failed-report transition in the model separately so it does not imply a
+   successful `execve`, which catches both reserving a real exit code and giving `fail` credit for having run the
+   requested program; `rattle/docs/THREAT_MODEL.md` and
    `rattle/docs/` updated with what a proved spawn covers.
 
 # Soundness and the trusted base
@@ -293,7 +308,7 @@ until the discussion that accepts the RFC settles them:
 
 1. Arbitrary programs from the start, not the composition of two Rattle proofs: `Command::new("/bin/sh")` is the common
    case. Composition stays a later RFC.
-2. The `fork` is one atomic step: one child becomes visible, with the calling thread alone and the state `Fork.antt`
+2. The `fork` step makes one child visible, with the calling thread alone and the state `Fork.antt`
    permits; no demand on the other threads of the parent, which may keep running while the copy is made.
 3. `wait4` alone in the first step; `waitid` after `status` is proved.
 4. Where the new model rows' oracle tests live — the existing `x86-user` test lists or a new process test folder — is
@@ -341,3 +356,10 @@ until the discussion that accepts the RFC settles them:
   instant at which the parent was copied — one child becomes visible, with the calling thread alone and the state
   `Fork.antt` permits, and the other threads may keep running; oxura's interleaving (a descriptor closed and a flag
   set between the two copies) is named, and the oracle tests keep it.
+- 2027-01-02: eighth draft, after DavidNiessen's review and oxura's two reads: the `Err` claim is scoped to a complete
+  four-byte child report — a parent-side read failure or a short report (`EIO`) concludes nothing about whether
+  `execve` succeeded, in the guide and the contract; the rows `run_child` needs are named as the ones `Calls.antt`
+  already has, with `rt_sigaction` (still in the runtime group) and the refinement's relation to them as what is
+  missing; the "one atomic step" phrasing is gone from the fork step and open question 2, leaving the no-one-instant
+  wording; and step 5 gains oxura's boundary pair (a fixture that exits 127 and a missing path), keeping the positive
+  `exited 127` case and checking the failed-report transition separately.
